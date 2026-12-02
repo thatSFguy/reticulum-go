@@ -263,6 +263,14 @@ type LocalDestination struct {
 	OnPacket        func(p *Packet)
 	OnLinkPlaintext func(plaintext []byte)
 
+	// OnLinkIdentified, when set, is called after a peer proves its
+	// identity (§6.7.6) on a link it opened to this destination. It
+	// receives the link_id and the peer's 64-byte public key, and is
+	// where an application binds the link as a backchannel with
+	// LinkManager.SetBackchannel. It runs before the LinkManager-wide
+	// SetRemoteIdentifiedHandler callback.
+	OnLinkIdentified func(linkID, pubKey []byte)
+
 	// BuildAnnounce, if non-nil, is called when the Transport receives
 	// a SPEC §7.2 path? request whose target_dest_hash matches this
 	// destination. The returned announce is broadcast as a path-response
@@ -909,6 +917,7 @@ func (t *Transport) handleLinkRequest(p *Packet) {
 	// Wire the local destination's OnLinkPlaintext callback if it has one.
 	link.mu.Lock()
 	link.OnInboundData = dest.OnLinkPlaintext
+	link.localDestHash = append([]byte(nil), p.DestHash...)
 	link.mu.Unlock()
 
 	logAt(t.logger, LogInfo, "link established (responder): id=%x peer LRREQ from %x", link.ID[:4], p.DestHash[:4])
@@ -1084,9 +1093,40 @@ func (t *Transport) handleLRProof(p *Packet) {
 	initID := t.initiatorIdentity
 	t.mu.RUnlock()
 	if initID != nil {
+		// Once identified, an upstream LXMF responder may use this link
+		// as a backchannel and send to us over it (§6.7.6;
+		// LXMRouter.delivery_remote_identified). Route what arrives to
+		// the local destination driven by the identity we prove, so it
+		// is handled rather than proved and silently dropped — and do it
+		// BEFORE the LINKIDENTIFY goes out, so nothing can arrive first.
+		t.wireInitiatorLinkInbound(link, initID)
 		if err := t.sendLinkIdentify(parsed.LinkID, link, initID); err != nil {
 			logAt(t.logger, LogWarn, "send LINKIDENTIFY: %v", err)
 		}
+	}
+}
+
+// wireInitiatorLinkInbound gives an initiator-side link the inbound
+// handler of the local destination owned by id, if there is exactly one
+// such destination with an OnLinkPlaintext handler. With several the
+// target would be ambiguous, so the link is left as it was.
+func (t *Transport) wireInitiatorLinkInbound(link *Link, id *Identity) {
+	want := id.Hash()
+	var handler func(plaintext []byte)
+	t.mu.RLock()
+	for _, d := range t.locals {
+		if d.Identity == nil || d.OnLinkPlaintext == nil || !bytesEqual(d.Identity.Hash(), want) {
+			continue
+		}
+		if handler != nil {
+			handler = nil
+			break
+		}
+		handler = d.OnLinkPlaintext
+	}
+	t.mu.RUnlock()
+	if handler != nil {
+		link.SetInboundDataHandlerIfUnset(handler)
 	}
 }
 
@@ -1211,6 +1251,14 @@ func (t *Transport) handleLinkIdentify(p *Packet) {
 	}
 	idHash := IdentityHashFromPublicKey(pubKey)
 	logAt(t.logger, LogInfo, "link %x identified as %x (SPEC §6.7.6, verified)", link.ID[:4], idHash)
+	if local := link.LocalDestHash(); local != nil {
+		t.mu.RLock()
+		dest := t.locals[hex.EncodeToString(local)]
+		t.mu.RUnlock()
+		if dest != nil && dest.OnLinkIdentified != nil {
+			dest.OnLinkIdentified(append([]byte(nil), link.ID...), append([]byte(nil), pubKey...))
+		}
+	}
 	if h := t.linkManager.remoteIdentifiedHandler(); h != nil {
 		h(append([]byte(nil), link.ID...), append([]byte(nil), pubKey...))
 	}
@@ -1573,7 +1621,9 @@ func (t *Transport) SendOverLink(responderDestHash []byte, plaintext []byte, tim
 	// failure mode v1.3.x is built to fix.
 	if len(plaintext) > LinkMDU {
 		var transportID []byte
-		if known := t.Recall(responderDestHash); known != nil {
+		// A backchannel (responder-side) link is routed by link_id
+		// alone, like the §11 responses sent on responder links.
+		if known := t.Recall(responderDestHash); known != nil && link.IsInitiator() {
 			transportID = known.TransportID
 		}
 		// A Resource transfer of this size needs far longer than the

@@ -202,16 +202,32 @@ func NewDelivery(transport *rns.Transport, identity *rns.Identity, buildAnnounce
 		held:          newHeldMessages(),
 	}
 	if err := transport.RegisterLocal(&rns.LocalDestination{
-		DestHash:        d.destHash,
-		Identity:        d.identity, // enables SPEC §6.5 PROOF emission on inbound DATA
-		OnPacket:        d.handleInbound,
-		OnLinkPlaintext: d.handleInboundLinkPlaintext,
-		BuildAnnounce:   buildAnnounce,
+		DestHash:         d.destHash,
+		Identity:         d.identity, // enables SPEC §6.5 PROOF emission on inbound DATA
+		OnPacket:         d.handleInbound,
+		OnLinkPlaintext:  d.handleInboundLinkPlaintext,
+		OnLinkIdentified: d.handleLinkIdentified,
+		BuildAnnounce:    buildAnnounce,
 	}); err != nil {
 		return nil, err
 	}
 	transport.RegisterAnnounceHandler(&heldReleaseHandler{d: d, nameHash: rns.NameHash(FullName())})
 	return d, nil
+}
+
+// handleLinkIdentified binds a link a peer opened to us as a
+// backchannel to that peer's own lxmf.delivery destination, once the
+// peer has proved its identity on it (§6.7.6). Upstream LXMF senders
+// identify on their delivery link after their first message over it is
+// proved (LXMRouter "backchannel identification"), precisely so the
+// recipient can answer over the same link; upstream receivers record
+// it in backchannel_links. Replies then reach the peer without a fresh
+// LINKREQUEST of our own.
+func (d *Delivery) handleLinkIdentified(linkID, pubKey []byte) {
+	peerDest := rns.DestinationHash(rns.NameHash(FullName()), rns.IdentityHashFromPublicKey(pubKey))
+	if err := d.transport.LinkManager().SetBackchannel(linkID, peerDest); err != nil {
+		d.errorf("backchannel on link %x: %w", linkID[:4], err)
+	}
 }
 
 // Hash returns this delivery destination's 16-byte hash.
@@ -315,6 +331,16 @@ func (d *Delivery) SendWithID(recipientDestHash []byte, title, content []byte, f
 	// re-deriving it inside sendOverLink would grind the proof-of-work a
 	// second time for every message that overflows the packet cap.
 	opts := d.stampOptionsForPeer(known.AppData, recipientDestHash)
+
+	// A link that is already up to the recipient — one we opened, or a
+	// backchannel the recipient opened to us and identified on — is
+	// used first, whatever the size. It is the route we know works right
+	// now; an opportunistic packet would be sent along the path table,
+	// which can be stale (e.g. still pointing at a connection the peer
+	// has since replaced) even while the peer's own link is fine.
+	if d.transport.LinkManager().ActiveTo(recipientDestHash) != nil {
+		return d.sendOverLink(recipientDestHash, title, content, fields, opts)
+	}
 
 	// Try opportunistic first. The size check runs on the STAMPED payload
 	// (a stamp costs 34 bytes of the 295-byte budget), so a stamped

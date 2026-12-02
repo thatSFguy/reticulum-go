@@ -103,6 +103,21 @@ type Link struct {
 	// somebody else mid-link.
 	remoteIdentity []byte
 
+	// localDestHash is the local destination a responder-side link was
+	// opened to. Nil on the initiator side.
+	localDestHash []byte
+
+	// backchannelDestHash, when set on a responder-side link, is the
+	// peer destination this link may also carry traffic TO. It is set
+	// only after the peer has identified (§6.7.6), by the application
+	// that knows which of the peer's destinations the identity maps to
+	// (LXMF: the peer's lxmf.delivery). This mirrors upstream LXMF's
+	// backchannel_links (LXMRouter.delivery_remote_identified): a reply
+	// rides the link the peer already opened instead of a new
+	// LINKREQUEST back across the mesh, which can fail on a stale path
+	// even while the peer's own link is up.
+	backchannelDestHash []byte
+
 	// pendingProofs maps hex(packet_hash) → channel that SendOverLink
 	// blocks on. handleLinkProof closes the channel (with nil) on
 	// successful proof verification, or sends an error on bad-sig.
@@ -649,19 +664,91 @@ func (lm *LinkManager) Get(linkID []byte) *Link {
 // Active returns the active Link (if any) toward responderDestHash.
 // Useful for "do I already have a link to this peer or do I need to
 // open one?". Returns nil if no active link is known.
+//
+// A link we initiated is preferred. Failing that, a responder-side link
+// whose identified peer was bound to responderDestHash with
+// SetBackchannel is returned, so a reply can ride the link the peer
+// opened to us.
 func (lm *LinkManager) ActiveTo(responderDestHash []byte) *Link {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
+	var backchannel *Link
 	for _, l := range lm.links {
 		l.mu.Lock()
-		match := l.State == LinkActive && len(l.peerDestHash) == len(responderDestHash) &&
+		active := l.State == LinkActive
+		match := active && len(l.peerDestHash) == len(responderDestHash) &&
 			bytesEqual(l.peerDestHash, responderDestHash)
+		bc := active && backchannel == nil && l.backchannelDestHash != nil &&
+			bytesEqual(l.backchannelDestHash, responderDestHash)
 		l.mu.Unlock()
 		if match {
 			return l
 		}
+		if bc {
+			backchannel = l
+		}
 	}
+	return backchannel
+}
+
+// SetBackchannel marks an active, identified responder-side link as
+// usable for sending to peerDestHash (see Link.backchannelDestHash).
+// The caller derives peerDestHash from the identity the peer proved;
+// an unidentified link is refused so a peer cannot claim to be
+// someone else's return path.
+func (lm *LinkManager) SetBackchannel(linkID, peerDestHash []byte) error {
+	if len(peerDestHash) != IdentityHashLen {
+		return fmt.Errorf("backchannel dest_hash must be %d bytes, got %d", IdentityHashLen, len(peerDestHash))
+	}
+	l := lm.Get(linkID)
+	if l == nil {
+		return fmt.Errorf("backchannel: unknown link_id %x", linkID)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch {
+	case l.responderIdentity == nil:
+		return errors.New("backchannel: not a responder-side link")
+	case l.State != LinkActive:
+		return fmt.Errorf("backchannel: link state is %s", l.State)
+	case l.remoteIdentity == nil:
+		return errors.New("backchannel: peer has not identified")
+	}
+	l.backchannelDestHash = append([]byte(nil), peerDestHash...)
 	return nil
+}
+
+// SetInboundDataHandlerIfUnset installs cb as this link's inbound
+// plaintext handler (small link DATA and assembled Resources alike)
+// unless one is already set, and reports whether it did.
+//
+// Responder-side links get their handler from the LocalDestination at
+// LINKREQUEST time. An initiator-side link has none, so DATA the
+// responder sends back on it was proved (§6.5.6) and then discarded.
+// That matters once we identify on the link (§6.7.6): an upstream LXMF
+// responder records it as a backchannel and may deliver its next
+// message to us over it (LXMRouter.delivery_remote_identified), and the
+// sender sees it delivered either way. Upstream LXMF wires the same
+// callback on its own initiated links (delivery_link_established).
+func (l *Link) SetInboundDataHandlerIfUnset(cb func(plaintext []byte)) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.OnInboundData != nil {
+		return false
+	}
+	l.OnInboundData = cb
+	return true
+}
+
+// LocalDestHash returns the local destination a responder-side link
+// was opened to, or nil for an initiator-side link.
+func (l *Link) LocalDestHash() []byte {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.localDestHash == nil {
+		return nil
+	}
+	return append([]byte(nil), l.localDestHash...)
 }
 
 // StartLinkAsInitiator generates an ephemeral X25519 + Ed25519 keypair
@@ -864,9 +951,15 @@ func (lm *LinkManager) AcceptIncomingLinkRequest(reqPkt *Packet, localID *Identi
 		Signing:            signing,
 		Encryption:         encryption,
 		myResponderEphPriv: respEphPriv, // kept around in case we want to renegotiate
-		responderIdentity:  localID,     // signs link DATA proofs (SPEC §6.5.6)
-		CreatedAt:          time.Now(),
-		LastActivity:       time.Now(),
+		// The initiator signs proofs of link DATA it receives with the
+		// ephemeral Ed25519 key it put in the LINKREQUEST (upstream
+		// Link.sign uses sig_prv, which for an initiator is that
+		// ephemeral key). Recording it lets Transport.handleLinkProof
+		// verify proofs for DATA we send back on a backchannel.
+		peerEd25519Pub:    append([]byte(nil), req.InitiatorEd25519Pub...),
+		responderIdentity: localID, // signs link DATA proofs (SPEC §6.5.6)
+		CreatedAt:         time.Now(),
+		LastActivity:      time.Now(),
 	}
 	key := hex.EncodeToString(id)
 	lm.mu.Lock()
