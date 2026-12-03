@@ -60,6 +60,16 @@ type Transport struct {
 	// ceiling that ParseResourceAdv enforces underneath it.
 	maxResourceSegments int
 
+	// announceStampsLax turns OFF §4.7 enforcement (it is on by default,
+	// as in RNS 1.6.2); destinationCost, when non-zero, overrides the
+	// required announce stamp value. See SetAnnounceStampEnforcement.
+	announceStampsLax bool
+	destinationCost   float64
+
+	// lrStampsLax turns OFF §6.1.1 link-request stamp enforcement (on
+	// by default, as RNS 1.6.2's LR_STAMPS_ENFORCED).
+	lrStampsLax bool
+
 	// channels holds the §6.8 Channel per link, keyed by hex(link_id).
 	channelMu sync.Mutex
 	channels  map[string]*Channel
@@ -225,6 +235,16 @@ type KnownIdentity struct {
 	// it only costs forward secrecy, never delivery: §3 permits falling
 	// back to the long-term key.
 	RatchetPub []byte `json:"ratchet_pub,omitempty"`
+
+	// LinkCost is the cost the destination requires on inbound link
+	// requests, from its last announce's validated §4.7 trailer, or nil
+	// when it announced none we could validate. A link initiator stamps
+	// its LINKREQUEST at this cost, or at LRCost when nil (SPEC §6.1.1).
+	LinkCost *float64 `json:"link_cost,omitempty"`
+
+	// StampValue is the measured value of the last announce's §4.7
+	// stamp, 0 when it carried none.
+	StampValue float64 `json:"stamp_value,omitempty"`
 }
 
 // X25519Public returns the first 32 bytes of PublicKey — the X25519 half.
@@ -272,6 +292,13 @@ type LocalDestination struct {
 	// to this destination via path? — they'd have to wait up to one
 	// announce_interval for our periodic announce to arrive.
 	BuildAnnounce func(context byte) (*Packet, error)
+
+	// LinkCost is the stamp cost this destination requires of inbound
+	// LINKREQUESTs (SPEC §6.1.1), and should equal the cost its
+	// announces carry (AnnounceOptions.LinkCost). Nil requires LRCost,
+	// as an RNS 1.6.2 destination that never set one does; 0 accepts
+	// unstamped requests. Clamped to LinkCostCap.
+	LinkCost *float64
 }
 
 // AnnounceHandler is called for every verified inbound announce whose
@@ -450,9 +477,23 @@ func (t *Transport) Restore(k *KnownIdentity) {
 		RatchetPub: append([]byte(nil), k.RatchetPub...),
 		Hops:       k.Hops,
 		EmittedAt:  k.EmittedAt,
+		StampValue: k.StampValue,
+	}
+	if k.LinkCost != nil {
+		lc := *k.LinkCost
+		cp.LinkCost = &lc
 	}
 	if k.TransportID != nil {
 		cp.TransportID = append([]byte(nil), k.TransportID...)
+	}
+	// A cache written before §4.7 stamps were stripped on receipt holds
+	// app_data with the 18-byte trailer still on. Strip it the same way
+	// a live announce would be, so applications never see it.
+	if cp.LinkCost == nil && len(cp.NameHash) == NameHashLen {
+		a := &Announce{DestHash: cp.DestHash, PublicKey: cp.PublicKey, NameHash: cp.NameHash, AppData: cp.AppData}
+		if a.CheckStamp(announceStampRequired) == AnnounceStampValid {
+			cp.AppData, cp.LinkCost, cp.StampValue = a.AppData, a.LinkCost, a.StampValue
+		}
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -702,10 +743,52 @@ func (t *Transport) handlePacketProof(p *Packet) {
 	}
 }
 
+// SetLinkRequestStampEnforcement controls the SPEC §6.1.1 responder
+// rule. With enforce true — the default, matching RNS 1.6.2's
+// LR_STAMPS_ENFORCED — a LINKREQUEST to one of our destinations whose
+// X25519 key is not a stamp at that destination's LinkCost is ignored.
+// With false, every well-formed request is answered, as RNS 1.6.1 did.
+func (t *Transport) SetLinkRequestStampEnforcement(enforce bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.lrStampsLax = !enforce
+}
+
+// SetAnnounceStampEnforcement controls the SPEC §4.7 receive rule. With
+// enforce true — the default, matching RNS 1.6.2's STAMPS_ENFORCED — an
+// announce whose stamp is missing or below the required value is dropped
+// before its signature is checked. With false, such an announce is
+// accepted with app_data kept verbatim, trailer and all, as RNS 1.6.1
+// did. required overrides the value demanded (DestinationCost, 23.5, by
+// default, upstream's per-interface destination_cost); pass 0 to keep it.
+func (t *Transport) SetAnnounceStampEnforcement(enforce bool, required float64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.announceStampsLax = !enforce
+	if required > 0 {
+		t.destinationCost = required
+	}
+}
+
 func (t *Transport) handleAnnounce(p *Packet) {
 	a, err := ParseAnnounce(p)
 	if err != nil {
 		t.rlog.Limited(LogInfo, "announce-parse", "announce parse: %v", err)
+		return
+	}
+	// SPEC §4.7: the stamp is checked before the signature, as upstream
+	// does — it is one SHA-256 against an Ed25519 verify, and announces
+	// reach this point unauthenticated on the single dispatcher.
+	t.mu.RLock()
+	lax, required := t.announceStampsLax, t.destinationCost
+	t.mu.RUnlock()
+	if required == 0 {
+		required = announceStampRequired
+	}
+	if st := a.CheckStamp(required); st != AnnounceStampValid && !lax {
+		// Upstream drops these silently, counted as filtered rather
+		// than as a protocol violation.
+		t.rlog.Limited(LogDebug, "announce-stamp", "announce dropped: dest=%x %s (value %.2f, need %.2f, SPEC §4.7)", a.DestHash[:4], st, a.StampValue, required)
 		return
 	}
 	if err := a.Verify(); err != nil {
@@ -802,6 +885,12 @@ func (t *Transport) handleAnnounce(p *Packet) {
 	// publishing ratchets can no longer decrypt tokens encrypted to
 	// one, so continuing to use it would silently black-hole them.
 	prev.RatchetPub = append([]byte(nil), a.RatchetPub...)
+	prev.LinkCost = nil
+	if a.LinkCost != nil {
+		lc := *a.LinkCost
+		prev.LinkCost = &lc
+	}
+	prev.StampValue = a.StampValue
 
 	// ROUTING STATE IS UNSIGNED. hops and transport_id come from the
 	// outer packet header and are NOT covered by the announce
@@ -899,6 +988,28 @@ func (t *Transport) handleLinkRequest(p *Packet) {
 	if dest.Identity == nil {
 		t.rlog.Limited(LogWarn, "linkreq-noidentity", "LINKREQUEST for local %x but no identity registered (cannot sign LRPROOF)", p.DestHash[:4])
 		return
+	}
+
+	// SPEC §6.1.1: the initiator's X25519 key must be a stamp at this
+	// destination's link cost. Checked before AcceptIncomingLinkRequest
+	// does any key agreement or registers a link — one SHA-256 for a
+	// stranger's packet, and the cheap gate against flooding the link
+	// table. Upstream ignores a failing request silently (no LRPROOF).
+	t.mu.RLock()
+	lrLax := t.lrStampsLax
+	t.mu.RUnlock()
+	if !lrLax {
+		req, err := ParseLinkRequest(p)
+		if err != nil {
+			t.rlog.Limited(LogInfo, "linkreq-parse", "LINKREQUEST parse: %v", err)
+			return
+		}
+		cost := announceLinkCost(dest.LinkCost)
+		if !LinkRequestStampValid(req, p.DestHash, cost) {
+			t.rlog.Limited(LogDebug, "linkreq-stamp", "LINKREQUEST for %x refused: stamp value %.2f below %.2f (SPEC §6.1.1)",
+				p.DestHash[:4], LinkRequestStampValue(req, p.DestHash), cost)
+			return
+		}
 	}
 
 	link, lrProof, err := t.linkManager.AcceptIncomingLinkRequest(p, dest.Identity, nil /* signalling */)
@@ -1705,7 +1816,16 @@ func (t *Transport) acquireLinkTo(responderDestHash []byte, deadline time.Time) 
 		return nil, ErrLinkPeerUnknown
 	}
 
-	link, lrReq, err := t.linkManager.StartLinkAsInitiator(responderDestHash, nil /* signalling */)
+	// SPEC §6.1.1: stamp at the cost the responder announced, or at
+	// LRCost when it announced none — an RNS 1.6.2 responder requires
+	// that much of every destination and ignores anything less.
+	cost := defaultLinkCost()
+	if known.LinkCost != nil {
+		cost = *known.LinkCost
+	}
+	stampCtx, cancel := context.WithDeadline(context.Background(), deadline)
+	link, lrReq, err := t.linkManager.StartLinkAsInitiatorStamped(stampCtx, responderDestHash, nil /* signalling */, cost)
+	cancel()
 	if err != nil {
 		return nil, fmt.Errorf("start link: %w", err)
 	}

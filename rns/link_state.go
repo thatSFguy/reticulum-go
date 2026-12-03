@@ -1,6 +1,7 @@
 package rns
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
@@ -664,41 +665,95 @@ func (lm *LinkManager) ActiveTo(responderDestHash []byte) *Link {
 	return nil
 }
 
-// StartLinkAsInitiator generates an ephemeral X25519 + Ed25519 keypair
-// and returns:
+// LinkStampTimeout is Transport.LINK_STAMP_TIMEOUT: how long an
+// initiator grinds a link-request stamp before giving up (SPEC §6.1.1).
+const LinkStampTimeout = 15 * time.Second
+
+// ErrLinkStampFailed is returned when a link-request stamp could not be
+// generated in time. Upstream closes the link locally with
+// STAMP_FAILURE and sends nothing; we never register the link at all.
+var ErrLinkStampFailed = errors.New("link request stamp generation failed")
+
+// LinkRequestStampMaterial is the §6.1.1 stamp material:
+// responder dest_hash || initiator Ed25519 pub.
+func LinkRequestStampMaterial(responderDestHash, initiatorEd25519Pub []byte) []byte {
+	m := make([]byte, 0, len(responderDestHash)+len(initiatorEd25519Pub))
+	m = append(m, responderDestHash...)
+	return append(m, initiatorEd25519Pub...)
+}
+
+// LinkRequestStampValue measures the stamp a LINKREQUEST's X25519 key
+// carries, as upstream Link.validate_request records it.
+func LinkRequestStampValue(req *LinkRequest, responderDestHash []byte) float64 {
+	return StampValue(LinkRequestStampMaterial(responderDestHash, req.InitiatorEd25519Pub), req.InitiatorX25519Pub)
+}
+
+// LinkRequestStampValid reports whether a LINKREQUEST's X25519 key
+// meets cost for responderDestHash: SHA-256(dest_hash || Ed25519 pub ||
+// X25519 pub) at or under the §5.7.2 target.
+func LinkRequestStampValid(req *LinkRequest, responderDestHash []byte, cost float64) bool {
+	return StampValid(LinkRequestStampMaterial(responderDestHash, req.InitiatorEd25519Pub), req.InitiatorX25519Pub, cost)
+}
+
+// StartLinkAsInitiator is StartLinkAsInitiatorStamped at LRCost, the
+// cost an RNS 1.6.2 responder requires of a destination that announced
+// none, with LinkStampTimeout.
+func (lm *LinkManager) StartLinkAsInitiator(responderDestHash []byte, sig *LinkSignalling) (*Link, *Packet, error) {
+	return lm.StartLinkAsInitiatorStamped(context.Background(), responderDestHash, sig, defaultLinkCost())
+}
+
+// StartLinkAsInitiatorStamped generates the initiator's ephemeral
+// Ed25519 + X25519 keypairs and returns:
 //
 //	link    -- a *Link in the Pending state (registered in the manager)
 //	request -- the LINKREQUEST packet to broadcast on the wire.
 //
+// SPEC §6.1.1: since RNS 1.6 the X25519 key is itself a proof-of-work
+// stamp at cost, over responder dest_hash || our Ed25519 pub, and an RNS
+// 1.6.2 responder silently ignores a request that misses its cost — even
+// a destination that announced none requires LRCost. Pass the cost from
+// the responder's announce (KnownIdentity.LinkCost), or LRCost; 0 draws
+// an unstamped key. Generation stops at ctx or LinkStampTimeout, and
+// returns ErrLinkStampFailed.
+//
 // The caller is responsible for transmitting `request`. When the
 // matching LRPROOF arrives, hand it to HandleLRProof to transition the
 // link to Active.
-func (lm *LinkManager) StartLinkAsInitiator(responderDestHash []byte, sig *LinkSignalling) (*Link, *Packet, error) {
+func (lm *LinkManager) StartLinkAsInitiatorStamped(ctx context.Context, responderDestHash []byte, sig *LinkSignalling, cost float64) (*Link, *Packet, error) {
 	if len(responderDestHash) != IdentityHashLen {
 		return nil, nil, fmt.Errorf("responder dest_hash must be %d bytes", IdentityHashLen)
 	}
 
-	ephPriv, ephPub, err := newClampedX25519()
-	if err != nil {
-		return nil, nil, err
-	}
 	// Initiator's ephemeral Ed25519 (per SPEC §6.1, both ephemerals are
 	// fresh — they are NOT the long-term identity keys). Per upstream
 	// RNS the initiator uses this priv to sign link DATA proofs for
 	// return-direction traffic; the responder verifies against the pub
-	// bytes carried in the LINKREQUEST. We retain the priv on the Link
-	// for that purpose (PR2 wires the actual signing path).
+	// bytes carried in the LINKREQUEST. It is generated FIRST because
+	// it fixes the §6.1.1 stamp material the X25519 key is ground over.
 	var ephEd25519Seed [32]byte
 	if _, err := rand.Read(ephEd25519Seed[:]); err != nil {
 		return nil, nil, fmt.Errorf("Ed25519 seed entropy: %w", err)
 	}
-	ephID, err := identityFromHalves([32]byte(ephPriv), ephEd25519Seed)
-	if err != nil {
-		return nil, nil, fmt.Errorf("derive ephemeral identity: %w", err)
-	}
 	ephEd25519Priv := ed25519.NewKeyFromSeed(ephEd25519Seed[:])
+	ephEd25519Pub := ephEd25519Priv.Public().(ed25519.PublicKey)
 
-	pkt, err := BuildLinkRequest(ephPub, ephID.PublicKey()[32:], responderDestHash, sig)
+	var ephPriv, ephPub []byte
+	var err error
+	if cost > 0 {
+		gctx, cancel := context.WithTimeout(ctx, LinkStampTimeout)
+		ephPriv, ephPub, err = GenerateStampedX25519(gctx, LinkRequestStampMaterial(responderDestHash, ephEd25519Pub), cost)
+		cancel()
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: cost %v: %v", ErrLinkStampFailed, cost, err)
+		}
+	} else {
+		ephPriv, ephPub, err = newClampedX25519()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	pkt, err := BuildLinkRequest(ephPub, ephEd25519Pub, responderDestHash, sig)
 	if err != nil {
 		return nil, nil, fmt.Errorf("BuildLinkRequest: %w", err)
 	}

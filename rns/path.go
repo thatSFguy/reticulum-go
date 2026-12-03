@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math/bits"
 	"sync"
 	"time"
 )
@@ -231,17 +230,6 @@ func pathRequestStampValid(target, tag, stamp []byte, cost int) bool {
 	buf = append(buf, stamp...)
 	d := sha256.Sum256(buf)
 	return leadingZeroBits(d[:]) >= cost
-}
-
-func leadingZeroBits(b []byte) int {
-	n := 0
-	for _, by := range b {
-		if by != 0 {
-			return n + bits.LeadingZeros8(by)
-		}
-		n += 8
-	}
-	return n
 }
 
 // generatePathRequestStamp grinds random 14-byte stamps until one clears
