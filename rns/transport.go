@@ -332,7 +332,14 @@ func NewTransport(logger Logger) *Transport {
 	// dead weight against MaxRetainedSegmentBytes. Release them with
 	// the link rather than waiting out the idle deadline — see
 	// segmentAssembler.dropLink for why that gap is exploitable.
-	t.linkManager.onLinkTornDown = t.segments.dropLink
+	//
+	// The link's §6.8 Channel goes with it for the same reason: its
+	// retransmit timers would otherwise keep firing at a link that can
+	// never carry another packet.
+	t.linkManager.onLinkTornDown = func(linkID []byte) {
+		t.segments.dropLink(linkID)
+		t.CloseChannel(linkID)
+	}
 	return t
 }
 
@@ -530,6 +537,7 @@ func (t *Transport) Broadcast(p *Packet) error {
 	if err != nil {
 		return err
 	}
+	t.noteLinkOutbound(p)
 	t.mu.RLock()
 	ifaces := append([]Interface(nil), t.interfaces...)
 	t.mu.RUnlock()
@@ -1175,13 +1183,13 @@ func (t *Transport) handleLRProof(p *Packet) {
 	// RESOURCE_ADV we send is silently dropped at the receiver because
 	// resource_strategy stays at the default ACCEPT_NONE.
 	//
-	// We don't currently track LRREQ-send time per-link; estimate RTT
-	// generously enough that the responder's max(measured, reported)
-	// won't degrade keepalive cadence. 0.05s is roughly a single LAN
-	// round-trip and matches what upstream typically computes for
-	// localhost rnsd hops. The exact value is non-load-bearing — only
-	// the act of sending the packet matters.
-	if err := t.sendLRRTT(parsed.LinkID, link, 0.05); err != nil {
+	// The body is the RTT we measured LINKREQUEST → LRPROOF
+	// (HandleLRProof). It is load-bearing: the responder takes
+	// max(its measurement, ours) and derives its §6.7.1 keepalive and
+	// stale time from it, and our own keepalive comes from the same
+	// value — so reporting what we measured keeps both ends' watchdogs
+	// on the same cadence.
+	if err := t.sendLRRTT(parsed.LinkID, link, link.RTT().Seconds()); err != nil {
 		logAt(t.logger, LogWarn, "send LRRTT: %v", err)
 	}
 
@@ -1340,16 +1348,21 @@ func (t *Transport) handleLinkIdentify(p *Packet) {
 // locally either way, and the peer falls back to the watchdog exactly
 // as it did before.
 //
-// The local consumer is told TeardownLocalClosed, not TeardownTimeout:
-// nothing timed out here, we decided. Only the idle sweep reports
-// TIMEOUT, via teardownLink.
+// The local consumer is told the §6.7.4 reason for a local close —
+// INITIATOR_CLOSED if we initiated the link, DESTINATION_CLOSED if we
+// were the responder (RNS/Link.py:782) — not TeardownTimeout: nothing
+// timed out here, we decided. Only the watchdog reports TIMEOUT.
 func (t *Transport) TeardownLink(linkID []byte) {
-	t.teardownLink(linkID, TeardownLocalClosed)
+	l := t.linkManager.Get(linkID)
+	if l == nil {
+		return
+	}
+	t.teardownLink(linkID, LocalTeardownReason(l.IsInitiator()))
 }
 
 // teardownLink is TeardownLink with the §6.7.4 reason the local
-// consumer should be told. It is unexported because the sweep is the
-// only caller that has a reason other than "we closed it".
+// consumer should be told. It is unexported because the watchdog is
+// the only caller with a reason other than "we closed it".
 func (t *Transport) teardownLink(linkID []byte, reason byte) {
 	l := t.linkManager.Get(linkID)
 	if l == nil {
@@ -1391,31 +1404,54 @@ func (t *Transport) handleLinkClose(p *Packet) {
 // PROOF acknowledging the packet, then forwards plaintext to the link's
 // OnInboundData callback (if set).
 func (t *Transport) handleLinkData(p *Packet) {
+	l := t.linkManager.Get(p.DestHash)
+	if l != nil {
+		isPing := p.Context == ContextKeepalive && len(p.Data) == 1 && p.Data[0] == keepalivePing
+		l.mu.Lock()
+		initiator := l.responderIdentity == nil && l.peerDestHash != nil
+		// SPEC §6.7.1: an initiator discards an inbound 0xFF KEEPALIVE
+		// before last_inbound is touched (RNS/Link.py:1051) — a ping
+		// sent TO an initiator neither refreshes it nor gets a pong.
+		if initiator && isPing {
+			l.mu.Unlock()
+			return
+		}
+		// §6.7.5 rule 1: every inbound packet on the link refreshes
+		// last_inbound and pulls a STALE link back to normal.
+		//
+		// Gated on authentication, which upstream does not do: KEEPALIVE
+		// bodies are unencrypted and RESOURCE parts carry no per-packet
+		// MAC, so anyone who has seen a link_id can forge either. On a
+		// link that has never carried an authenticated packet, letting
+		// those refresh the watchdog would let an attacker hold a
+		// responder link open indefinitely, defeating the stale close
+		// that reclaims entries from the link table. An upstream peer
+		// authenticates the link at once — the initiator's LRRTT is
+		// encrypted, and the responder's LRPROOF is signed — so this
+		// costs a real peer nothing. Encrypted contexts that arrive
+		// before then refresh the clock themselves once they decrypt
+		// (NoteInboundTraffic).
+		if l.State == LinkActive && l.authenticated {
+			l.noteInboundLocked(time.Now())
+		}
+		l.mu.Unlock()
+	}
+
 	if p.Context == ContextKeepalive {
-		l := t.linkManager.Get(p.DestHash)
 		if l == nil {
 			return
 		}
 		l.mu.Lock()
-		// KEEPALIVE bodies are unencrypted by design (upstream parity),
-		// so anyone who observes a link_id can send one. Refreshing the
-		// idle timer on an UNAUTHENTICATED link would let an attacker
-		// keep links alive indefinitely — defeating the 15-minute sweep
-		// that is the only thing reclaiming entries from the link table.
-		// A link that has carried at least one authenticated DATA packet
-		// is a real peer, and its keepalives are honoured as before.
-		if l.authenticated {
-			l.LastActivity = time.Now()
-		}
 		isResponder := l.responderIdentity != nil
+		pongDue := !time.Now().Before(l.lastOutboundLocked().Add(LinkKeepaliveForRTT(l.rtt)))
+		active := l.State == LinkActive
 		l.mu.Unlock()
-		// The link responder answers every inbound ping (0xFF) with a
-		// pong (0xFE) so the initiator's keepalive timer is refreshed
-		// on an otherwise-idle link (RNS/Link.py:1150-1151). Without
-		// this, an upstream RNS initiator sees no inbound traffic,
-		// marks the link STALE after 2×keepalive, and tears it down.
-		// The pong stays HEADER_1 — link packets route by link_table.
-		if isResponder && len(p.Data) == 1 && p.Data[0] == keepalivePing {
+		// SPEC §6.7.1: the responder answers a ping (0xFF) with a pong
+		// (0xFE) only when it has sent nothing on the link for
+		// `keepalive` seconds (RNS/Link.py:1252-1257). Any other traffic
+		// we sent already refreshed the initiator's last_inbound. The
+		// pong stays HEADER_1 — link packets route by link_table.
+		if active && isResponder && pongDue && len(p.Data) == 1 && p.Data[0] == keepalivePing {
 			pong, err := BuildLinkKeepalivePong(l.ID)
 			if err != nil {
 				logAt(t.logger, LogError, "build keepalive pong: %v", err)
@@ -1449,9 +1485,15 @@ func (t *Transport) handleLinkData(p *Packet) {
 		t.handleResourcePart(p)
 		return
 	case ContextChannel:
-		// SPEC §6.8 — a message-typed stream message. Consumed here and
-		// dispatched to the link's Channel by message type.
+		// SPEC §6.8 — a message-typed stream message. Consumed here:
+		// proved (§6.8.4), then ordered by the link's Channel and
+		// dispatched by message type.
 		t.handleChannel(p)
+		return
+	case ContextLRRTT:
+		// SPEC §6.3 / §6.7.1 — the initiator's measured RTT, which sets
+		// the responder's keepalive cadence.
+		t.handleLRRTT(p)
 		return
 	case ContextRequest:
 		// SPEC §11.1 — an over-Link RPC call. Consumed here: the
@@ -1496,22 +1538,29 @@ func (t *Transport) handleLinkData(p *Packet) {
 	// Emit the explicit-form link DATA proof BEFORE returning so the
 	// sender's PacketReceipt can resolve quickly. (SPEC §6.5.6 — without
 	// this the sender retransmits and eventually tears the link down.)
-	//
-	// Two paths depending on which side of the handshake we are:
-	//
-	//   responder side (responderIdentity != nil): sign with our
-	//   destination identity's long-term Ed25519 priv per upstream
-	//   RNS/Link.py:279. The initiator validates against our long-term
-	//   pub (it cached that pub when it looked us up to send the
-	//   LINKREQUEST).
-	//
-	//   initiator side (initiatorEd25519Priv != nil): sign with the
-	//   ephemeral Ed25519 priv we generated at link-creation time. The
-	//   responder validates against the ephemeral pub bytes carried in
-	//   the LINKREQUEST body (which it already parsed and verified).
-	//
-	// A link should always have exactly one of these set; if neither
-	// (test paths constructing Links manually), we skip and log.
+	t.proveLinkPacket(link, p)
+}
+
+// proveLinkPacket emits the explicit-form link proof for an inbound
+// link packet (SPEC §6.5.6, RNS/Link.py prove_packet): packet_hash ||
+// Ed25519 signature over it, as a PROOF addressed to the link_id.
+//
+// Two paths depending on which side of the handshake we are:
+//
+//	responder side (responderIdentity != nil): sign with our
+//	destination identity's long-term Ed25519 priv per upstream
+//	RNS/Link.py:279. The initiator validates against our long-term
+//	pub (it cached that pub when it looked us up to send the
+//	LINKREQUEST).
+//
+//	initiator side (initiatorEd25519Priv != nil): sign with the
+//	ephemeral Ed25519 priv we generated at link-creation time. The
+//	responder validates against the ephemeral pub bytes carried in
+//	the LINKREQUEST body (which it already parsed and verified).
+//
+// A link should always have exactly one of these set; if neither
+// (test paths constructing Links manually), we skip and log.
+func (t *Transport) proveLinkPacket(link *Link, p *Packet) {
 	link.mu.Lock()
 	signer := link.responderIdentity
 	initPriv := link.initiatorEd25519Priv
@@ -1830,6 +1879,12 @@ func (t *Transport) acquireLinkTo(responderDestHash []byte, deadline time.Time) 
 		return nil, fmt.Errorf("start link: %w", err)
 	}
 	applyMultihopRouting(lrReq, known.TransportID)
+	// request_time for the §6.7.1 RTT (RNS/Link.py:416). Recorded at
+	// the broadcast, not at link creation, so time spent building the
+	// request does not inflate the RTT.
+	link.mu.Lock()
+	link.requestSentAt = time.Now()
+	link.mu.Unlock()
 	if err := t.Broadcast(lrReq); err != nil {
 		t.linkManager.CloseLink(link.ID)
 		return nil, fmt.Errorf("%w: broadcast LINKREQUEST: %v", ErrLinkSendFailed, err)
@@ -1884,9 +1939,19 @@ func (t *Transport) handleLinkProof(p *Packet) {
 		t.rlog.Limited(LogInfo, "linkproof-reject", "link DATA proof reject: %v", err)
 		return
 	}
+	// A verified proof is life from the peer: upstream's last_proof
+	// (RNS/Packet.py:470) is part of the §6.7.1 watchdog anchor.
+	now := time.Now()
 	link.mu.Lock()
-	link.LastActivity = time.Now()
+	link.lastProof = now
+	link.LastActivity = now
+	link.stale = false
 	link.mu.Unlock()
+	// §6.8.4: a proof of one of our CHANNEL envelopes settles it in the
+	// channel's TX ring.
+	if c := t.channelFor(link.ID); c != nil && c.packetDelivered(packetHash) {
+		return
+	}
 	if !link.signalProof(hex.EncodeToString(packetHash), nil) {
 		// No waiter — proof for a packet we didn't track (e.g. a
 		// duplicate ack, or an ack that arrived after our wait timed
@@ -1918,14 +1983,29 @@ func applyMultihopRouting(p *Packet, transportID []byte) {
 	p.TransportID = append([]byte(nil), transportID...)
 }
 
-// Default lifetime parameters for outbound links. Conservative: KEEPALIVE
-// often enough to keep upstream's STAY_TIME timer (~10 min) from firing,
-// idle teardown long after a peer would have torn down on their own.
-// Both can be overridden per-Transport via SetLinkLifetime.
+// Link lifetime defaults. The §6.7 keepalive and stale timing is NOT
+// configured here — it is derived per link from the measured RTT, as
+// upstream derives it (see link_watchdog.go). These knobs bound it:
+//
+//   - DefaultLinkKeepaliveInterval caps the interval at which an
+//     initiator pings. It equals upstream's KEEPALIVE_MAX, so by default
+//     the RTT-derived interval is used unchanged; a smaller value only
+//     makes us ping more often than upstream would, never less.
+//   - DefaultLinkIdleTimeout is a backstop that closes a link nothing
+//     authenticated has arrived on for that long. It matches LXMF's
+//     LINK_MAX_INACTIVITY (20 min, LXMF/LXMRouter.py). With the §6.7.2
+//     stale close in place (at most 2 × 360s + 5s of silence) it fires
+//     only when configured shorter than that.
+//   - DefaultLinkSweepInterval is the watchdog's resolution. Upstream's
+//     watchdog never sleeps longer than WATCHDOG_MAX_SLEEP = 5s, the
+//     shortest keepalive is 5s and the stale grace is 5s, so the sweep
+//     must run well inside that.
+//
+// All can be overridden per-Transport via SetLinkLifetime.
 const (
-	DefaultLinkKeepaliveInterval = 4 * time.Minute
-	DefaultLinkIdleTimeout       = 15 * time.Minute
-	DefaultLinkSweepInterval     = 30 * time.Second
+	DefaultLinkKeepaliveInterval = LinkKeepaliveMax
+	DefaultLinkIdleTimeout       = 20 * time.Minute
+	DefaultLinkSweepInterval     = time.Second
 )
 
 // linkLifetime carries the configurable timing for the link sweeper.
@@ -1936,8 +2016,14 @@ type linkLifetime struct {
 	sweep     time.Duration
 }
 
-// SetLinkLifetime overrides the default keepalive/idle/sweep parameters.
-// Must be called before RunLinkSweeper. Zero values keep the defaults.
+// SetLinkLifetime overrides the default keepalive-cap/idle/sweep
+// parameters. Must be called before RunLinkSweeper. Zero values keep
+// the defaults.
+//
+// keepalive caps the initiator's ping interval; the interval actually
+// used is min(keepalive, the link's RTT-derived §6.7.1 interval). It
+// does not change when a link goes stale — that is always
+// 2 × the RTT-derived interval, matching what the peer expects.
 func (t *Transport) SetLinkLifetime(keepalive, idle, sweep time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1955,12 +2041,15 @@ func (t *Transport) SetLinkLifetime(keepalive, idle, sweep time.Duration) {
 	}
 }
 
-// RunLinkSweeper periodically scans the LinkManager and:
-//  1. Emits a KEEPALIVE packet on Active outbound (initiator-side) links
-//     whose LastActivity is older than the keepalive interval, so the
-//     responder doesn't tear them down for inactivity.
-//  2. Closes any Active link (initiator OR responder side) idle longer
-//     than the idle timeout, freeing state.
+// RunLinkSweeper runs the SPEC §6.7 link watchdog over every Active
+// link, once per sweep interval:
+//  1. On initiator-side links, emits a 0xFF KEEPALIVE when keepalive
+//     has passed since the peer was last heard from or since we last
+//     sent anything, and we have not pinged within keepalive (§6.7.1).
+//  2. Marks a link STALE after 2 × keepalive of inbound silence, and
+//     closes it with TeardownTimeout — sending LINKCLOSE — if nothing
+//     arrives within LinkStaleGrace (§6.7.2).
+//  3. Closes any link idle longer than the idle backstop.
 //
 // Run as a goroutine alongside Transport.Run. Returns when ctx is done.
 func (t *Transport) RunLinkSweeper(ctx context.Context) {
@@ -2004,18 +2093,23 @@ func (t *Transport) ensureLifetime() linkLifetime {
 	return *t.lifetime
 }
 
-// sweepLinks is one pass of the link housekeeping loop. Exposed so
-// tests can drive it deterministically without depending on the ticker.
+// sweepLinks is one pass of the link watchdog. Exposed so tests can
+// drive it deterministically without depending on the ticker.
+//
+// It mirrors the ACTIVE and STALE branches of upstream's
+// __watchdog_job (RNS/Link.py:857-879); the PENDING/HANDSHAKE branches
+// are handled by acquireLinkTo's handshake deadline instead.
 func (t *Transport) sweepLinks() {
 	lifetime := t.ensureLifetime()
-	keepalive := lifetime.keepalive
-	idle := lifetime.idle
+	t.sweepLinksAt(time.Now(), lifetime.keepalive, lifetime.idle)
+}
 
-	now := time.Now()
+func (t *Transport) sweepLinksAt(now time.Time, pingCap, idle time.Duration) {
 	type action struct {
 		linkID    []byte
 		keepalive bool
 		close     bool
+		why       string
 	}
 	var actions []action
 
@@ -2026,23 +2120,47 @@ func (t *Transport) sweepLinks() {
 			l.mu.Unlock()
 			continue
 		}
-		isInitiator := l.responderIdentity == nil && l.peerDestHash != nil
-		idleFor := now.Sub(l.LastActivity)
 		linkID := append([]byte(nil), l.ID...)
-		l.mu.Unlock()
+		isInitiator := l.responderIdentity == nil && l.peerDestHash != nil
+		keepalive := LinkKeepaliveForRTT(l.rtt)
+		staleTime := keepalive * LinkStaleFactor
+		anchor := l.staleAnchorLocked()
 
 		switch {
-		case idleFor >= idle:
-			actions = append(actions, action{linkID: linkID, close: true})
-		case isInitiator && idleFor >= keepalive:
-			actions = append(actions, action{linkID: linkID, keepalive: true})
+		case l.stale:
+			// §6.7.2: the grace window passed with no inbound packet
+			// (any inbound clears l.stale). Close as TIMEOUT.
+			if !now.Before(l.staleSince.Add(LinkStaleGrace)) {
+				actions = append(actions, action{linkID: linkID, close: true, why: "stale"})
+			}
+		case now.Sub(l.LastActivity) >= idle:
+			actions = append(actions, action{linkID: linkID, close: true, why: "idle"})
+		default:
+			ping := keepalive
+			if pingCap > 0 && pingCap < ping {
+				ping = pingCap
+			}
+			// §6.7.1: keepalive is due when `keepalive` has passed since
+			// the anchor OR since our last outbound, and — initiator
+			// only — we have not pinged within it.
+			due := !now.Before(anchor.Add(ping)) || !now.Before(l.lastOutboundLocked().Add(ping))
+			if due && isInitiator && !now.Before(l.lastKeepalive.Add(ping)) {
+				actions = append(actions, action{linkID: linkID, keepalive: true})
+			}
+			if !now.Before(anchor.Add(staleTime)) {
+				l.stale = true
+				l.staleSince = now
+				logAt(t.logger, LogDebug, "link %x stale: nothing heard for %v (keepalive %v)",
+					linkID[:4], now.Sub(anchor).Round(time.Second), keepalive)
+			}
 		}
+		l.mu.Unlock()
 	}
 	t.linkManager.mu.Unlock()
 
 	for _, a := range actions {
 		if a.close {
-			logAt(t.logger, LogInfo, "link sweep: closing idle link %x", a.linkID[:4])
+			logAt(t.logger, LogInfo, "link watchdog: closing %s link %x", a.why, a.linkID[:4])
 			// SPEC §6.7.2: the watchdog emits a teardown packet AND
 			// sets teardown_reason = TIMEOUT, so the peer does not sit
 			// through its own timeout to reach the conclusion we just
@@ -2063,16 +2181,14 @@ func (t *Transport) sweepLinks() {
 			// destination's packet filter drop the keepalive as "for
 			// another transport instance" (SPEC §6.4.3) — so the link
 			// would silently go stale on any multi-hop path.
+			//
+			// Broadcast records last_outbound and last_keepalive
+			// (noteLinkOutbound). It deliberately does NOT touch the
+			// inbound clocks: our own ping is no evidence the peer is
+			// alive, and refreshing on it is what used to keep links to
+			// dead peers open forever.
 			if err := t.Broadcast(pkt); err != nil {
 				logAt(t.logger, LogWarn, "link sweep: broadcast keepalive: %v", err)
-				continue
-			}
-			// Bump LastActivity so we don't immediately re-emit on the
-			// next tick if keepalive is short and broadcast takes time.
-			if l := t.linkManager.Get(a.linkID); l != nil {
-				l.mu.Lock()
-				l.LastActivity = time.Now()
-				l.mu.Unlock()
 			}
 		}
 	}

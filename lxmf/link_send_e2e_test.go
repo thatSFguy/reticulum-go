@@ -663,6 +663,10 @@ func TestSweeperEmitsKeepalive(t *testing.T) {
 	rns.TestSetLinkLastActivity(bobLink, time.Now().Add(-1*time.Minute))
 	bobBefore := rns.TestGetLinkLastActivity(bobLink)
 
+	// SPEC §6.7.1: a ping is due only once the (capped) keepalive has
+	// passed since the peer was last heard from or since we last sent
+	// anything — and the delivery proof just crossed the link.
+	time.Sleep(20 * time.Millisecond)
 	f.tA.SweepLinksForTest()
 
 	// Wait for the keepalive to traverse the pipe and bob's dispatcher

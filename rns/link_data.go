@@ -229,14 +229,16 @@ const ContextKeepalive = 0xFA
 // RNS/Link.py:440-442 (initiator send) + 534-553 (responder activate).
 const ContextLRRTT = 0xFE
 
-// Keepalive sentinel bytes. The link initiator periodically sends a
-// ping (0xFF); the responder answers every ping with a pong (0xFE) so
-// the initiator's activity timer is refreshed on an otherwise-idle
-// link. Verbatim from upstream RNS: send_keepalive emits bytes([0xFF])
-// (RNS/Link.py:849) and the responder replies bytes([0xFE]) on an
-// inbound 0xFF (RNS/Link.py:1150-1151). KEEPALIVE packets are NOT
-// encrypted — the body is the single sentinel byte on the wire
-// (RNS/Packet.py:206-209).
+// Keepalive sentinel bytes (SPEC §6.7.1). Only the link initiator
+// originates keepalives: a ping (0xFF) once `keepalive` has passed
+// since it last heard from the peer or last sent anything
+// (RNS/Link.py:862-864, send_keepalive at :912). The responder answers
+// a ping with a pong (0xFE) only when it has itself sent nothing on the
+// link for `keepalive` (RNS/Link.py:1252-1257) — any other traffic
+// already refreshed the initiator. An initiator discards an inbound
+// 0xFF without touching its timers (RNS/Link.py:1051). KEEPALIVE
+// packets are NOT encrypted — the body is the single sentinel byte on
+// the wire (RNS/Packet.py:211-214).
 const (
 	keepalivePing byte = 0xFF
 	keepalivePong byte = 0xFE
@@ -276,9 +278,10 @@ func buildKeepalivePacket(linkID []byte, sentinel byte) (*Packet, error) {
 // responder right after the link transitions to Active on the
 // initiator's side. Body is a msgpack-packed float64 carrying the
 // measured RTT in seconds. The responder takes max(its own measurement,
-// our reported value) — so a small estimate here is fine; the value
-// matters less than the act of sending it (which triggers the
-// responder's link_established_callback).
+// our reported value) and derives its §6.7.1 keepalive and stale time
+// from the result, so the value should be the RTT we actually measured
+// — the one our own keepalive is derived from. Sending it is also what
+// fires the responder's link_established_callback.
 func BuildLinkRTT(linkID, signing, encryption []byte, rttSeconds float64) (*Packet, error) {
 	if len(linkID) != IdentityHashLen {
 		return nil, fmt.Errorf("link_id must be %d bytes", IdentityHashLen)
@@ -382,26 +385,47 @@ func msgpackMarshalFloat64(v float64) ([]byte, error) {
 
 // --- LINKCLOSE (SPEC §6.7.3) ------------------------------------------
 
-// Teardown reasons (SPEC §6.7.4). These are LOCAL state values; the
-// LINKCLOSE packet carries no reason code, and a receiver infers which
-// applies from whether it is the initiator or the responder.
+// Teardown reasons (SPEC §6.7.4, RNS/Link.py:117-120). These are LOCAL
+// state values; the LINKCLOSE packet carries no reason code, and each
+// side derives the reason from its own role.
+//
+// INITIATOR_CLOSED and DESTINATION_CLOSED name which SIDE closed, not
+// whether it was us: a local teardown reports INITIATOR_CLOSED on an
+// initiator and DESTINATION_CLOSED on a responder (RNS/Link.py:782),
+// and a received LINKCLOSE reports the opposite, so both ends agree on
+// who closed. To ask "did we close this?", compare against
+// LocalTeardownReason(initiator).
 const (
-	// TeardownLocalClosed is NOT a §6.7.4 value — that table has no
-	// entry for "we closed it ourselves", because upstream's teardown()
-	// leaves teardown_reason unset on a local close and only the three
-	// values below are ever assigned. This makes that absence explicit
-	// rather than borrowing a reason that describes something else.
-	//
-	// It matters because §6.7.2 gives the reason exactly one job: let
-	// the application "distinguish 'the peer went dark' from 'the peer
-	// cleanly closed'". Reporting TIMEOUT for a deliberate local
-	// teardown destroys the distinction the field exists to carry.
-	TeardownLocalClosed = 0x00
-
 	TeardownTimeout           = 0x01 // watchdog STALE → CLOSED; no LINKCLOSE seen
-	TeardownInitiatorClosed   = 0x02 // we are the responder; the initiator closed
-	TeardownDestinationClosed = 0x03 // we are the initiator; the responder closed
+	TeardownInitiatorClosed   = 0x02 // the initiator closed (inbound LINKCLOSE on a responder, or our own close as initiator)
+	TeardownDestinationClosed = 0x03 // the responder closed (inbound LINKCLOSE on an initiator, or our own close as responder)
+
+	// TeardownStampFailure is RNS ≥ 1.6, initiator only: generating the
+	// link-request stamp (§6.1.1) failed, timed out or was cancelled,
+	// so no LINKREQUEST was sent (RNS/Link.py:348).
+	TeardownStampFailure = 0x04
+
+	// TeardownLocalClosed is no longer reported.
+	//
+	// Deprecated: through v0.9.0 Transport.TeardownLink reported this
+	// out-of-table 0x00 for a local close, on the mistaken reading that
+	// upstream leaves teardown_reason unset there. Upstream sets
+	// INITIATOR_CLOSED or DESTINATION_CLOSED by role (SPEC §6.7.4), and
+	// so do we now. Use LocalTeardownReason to recognise a local close.
+	// The constant is kept only so existing comparisons still compile;
+	// nothing emits it.
+	TeardownLocalClosed = 0x00
 )
+
+// LocalTeardownReason is the §6.7.4 reason a link reports when this
+// side closes it deliberately: INITIATOR_CLOSED if we initiated the
+// link, DESTINATION_CLOSED if we were the responder (RNS/Link.py:782).
+func LocalTeardownReason(initiator bool) byte {
+	if initiator {
+		return TeardownInitiatorClosed
+	}
+	return TeardownDestinationClosed
+}
 
 // BuildLinkClose builds the §6.7.3 teardown packet for a link: DATA,
 // context 0xFC, dest_hash = link_id, body = the link_id encrypted under

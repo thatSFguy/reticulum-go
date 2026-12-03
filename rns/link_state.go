@@ -21,9 +21,10 @@ import (
 //	Active   : handshake complete; can send/receive DATA on the link.
 //	Closed   : torn down, never reopens with this link_id.
 //
-// KEEPALIVE-driven Expired/Stale states are deferred to a follow-up;
-// the basic state machine here is enough for opportunistic-vs-link
-// fallback in Delivery.Send (PR 3 of the link-delivery work).
+// Upstream's STALE state (SPEC §6.7.2) is a flag on an Active link
+// rather than a LinkState of its own — see Link.IsStale — so every
+// "is it usable?" check keeps reading State == LinkActive, as a stale
+// link remains usable until the watchdog closes it.
 //
 // All public methods on Link and LinkManager are safe to call from
 // multiple goroutines.
@@ -90,11 +91,13 @@ type Link struct {
 	// life of the link. PR2 will add the signing path that consumes this.
 	initiatorEd25519Priv []byte
 
-	// peerEd25519Pub is the long-term Ed25519 public key of the responder.
-	// Captured at HandleLRProof time when we are the initiator (not on
-	// the LRPROOF wire — taken from the responder's prior announce). Used
-	// by Transport.handleLinkProof to verify inbound link DATA proofs
-	// the responder signs to ack our outbound DATA.
+	// peerEd25519Pub is the key that signs the peer's link DATA proofs
+	// (upstream's peer_sig_pub). On an initiator-side link it is the
+	// responder's long-term Ed25519 key, captured at HandleLRProof time
+	// (not on the LRPROOF wire — taken from the responder's prior
+	// announce). On a responder-side link it is the initiator's
+	// ephemeral Ed25519 key from the LINKREQUEST. Used by
+	// Transport.handleLinkProof to verify proofs of what we sent.
 	peerEd25519Pub []byte
 
 	// remoteIdentity is the peer's 64-byte announced public key, proved
@@ -142,8 +145,29 @@ type Link struct {
 	// sweep that bounds the link table.
 	authenticated bool
 
-	CreatedAt    time.Time
+	CreatedAt time.Time
+	// LastActivity is the idle clock the sweep's idle backstop and the
+	// responder-link eviction read: refreshed by every authenticated
+	// inbound packet (keepalives included) and every verified proof.
+	// It is NOT refreshed by our own outbound traffic — a link we keep
+	// pinging is not thereby alive.
 	LastActivity time.Time
+
+	// SPEC §6.7 watchdog state; see link_watchdog.go. Inbound and
+	// outbound clocks are deliberately separate, as upstream keeps them
+	// (RNS/Link.py last_inbound / last_outbound / last_proof /
+	// last_keepalive): staleness is judged on what the PEER sent, and
+	// the keepalive/pong gates on what WE sent.
+	rtt           time.Duration // 0 until measured
+	rttReceived   bool          // responder: LRRTT processed
+	requestSentAt time.Time     // initiator: LINKREQUEST broadcast time
+	activatedAt   time.Time
+	lastInbound   time.Time
+	lastProof     time.Time
+	lastOutbound  time.Time
+	lastKeepalive time.Time
+	stale         bool
+	staleSince    time.Time
 
 	// OnInboundData is called from the Transport's dispatcher with each
 	// successfully decrypted link DATA payload. Non-nil during Active.
@@ -184,7 +208,7 @@ func (l *Link) MarkAuthenticated() {
 func (l *Link) NoteInboundTraffic() {
 	l.mu.Lock()
 	l.authenticated = true
-	l.LastActivity = time.Now()
+	l.noteInboundLocked(time.Now())
 	l.mu.Unlock()
 }
 
@@ -202,7 +226,7 @@ func (l *Link) RemoteIdentity() []byte {
 
 // IsInitiator returns true when this Link was opened locally (we sent
 // the LINKREQUEST). Initiator-side links carry initiatorEd25519Priv
-// and peerEd25519Pub; responder-side links carry responderIdentity.
+// and peerDestHash; responder-side links carry responderIdentity.
 func (l *Link) IsInitiator() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -537,8 +561,10 @@ func (lm *LinkManager) resourceAssembledHandler() func(linkID, body []byte) {
 // for the whole window.
 //
 // The callback receives the link_id and a teardown reason — one of the
-// three §6.7.4 values, or TeardownLocalClosed when we closed it
-// ourselves. It fires only for a link that reached Active, and exactly
+// §6.7.4 values. A deliberate local close (Transport.TeardownLink)
+// reports LocalTeardownReason(initiator) exactly as upstream does, so
+// INITIATOR_CLOSED / DESTINATION_CLOSED name which side closed, not
+// whether it was us. It fires only for a link that reached Active, and exactly
 // once per closure, but implementations should still be idempotent
 // (SPEC §12, pitfall 3): the closure can originate from an inbound
 // LINKCLOSE, the idle sweep, or a local teardown. It is invoked without
@@ -839,7 +865,23 @@ func (lm *LinkManager) HandleLRProof(p *Packet, responderEd25519Pub []byte) (*Li
 		l.MTU = parsed.Signalling.MTU
 	}
 	l.State = LinkActive
-	l.LastActivity = time.Now()
+	now := time.Now()
+	l.LastActivity = now
+	// SPEC §6.7.1: rtt = now - request_time, activated_at = last_proof
+	// = now (RNS/Link.py:528-537). The RTT sets this link's keepalive
+	// and is what we report to the responder in the LRRTT.
+	sentAt := l.requestSentAt
+	if sentAt.IsZero() {
+		sentAt = l.CreatedAt
+	}
+	if !sentAt.IsZero() && now.After(sentAt) {
+		l.rtt = now.Sub(sentAt)
+	}
+	l.activatedAt = now
+	l.lastProof = now
+	// The LRPROOF is signed by the responder's long-term key, so the
+	// peer is authenticated: its keepalive pongs may refresh the link.
+	l.authenticated = true
 	l.myEphemeralX25519Priv = nil // no longer needed
 	// Cache responder's long-term Ed25519 pubkey so handleLinkProof can
 	// validate ack proofs against it without round-tripping through
@@ -920,8 +962,13 @@ func (lm *LinkManager) AcceptIncomingLinkRequest(reqPkt *Packet, localID *Identi
 		Encryption:         encryption,
 		myResponderEphPriv: respEphPriv, // kept around in case we want to renegotiate
 		responderIdentity:  localID,     // signs link DATA proofs (SPEC §6.5.6)
-		CreatedAt:          time.Now(),
-		LastActivity:       time.Now(),
+		// The initiator signs proofs of what we send it with the
+		// ephemeral Ed25519 key from its LINKREQUEST (upstream's
+		// peer_sig_pub). Needed to validate proofs of our CHANNEL
+		// packets (§6.8.4).
+		peerEd25519Pub: append([]byte(nil), req.InitiatorEd25519Pub...),
+		CreatedAt:      time.Now(),
+		LastActivity:   time.Now(),
 	}
 	key := hex.EncodeToString(id)
 	lm.mu.Lock()
@@ -971,7 +1018,7 @@ var ErrTooManyLinks = errors.New("link table full; refusing inbound link request
 // WHY: LINKREQUEST is unauthenticated by design (SPEC §6), and every
 // distinct initiator public key derives a distinct link_id — so before
 // this bound existed, a flood inserted one entry per request, each
-// holding session keys, reaped only by the 15-minute idle sweep. It was
+// holding session keys, reaped only by the idle sweep. It was
 // simultaneously a memory leak and a CPU amplifier (each request costs
 // two X25519 operations and an Ed25519 sign, inline on the dispatcher).
 //
@@ -1039,7 +1086,6 @@ func (lm *LinkManager) HandleLinkData(p *Packet) ([]byte, *Link, error) {
 	signing := l.Signing
 	encryption := l.Encryption
 	cb := l.OnInboundData
-	l.LastActivity = time.Now()
 	l.mu.Unlock()
 
 	plaintext, err := ParseLinkDataPacket(p, signing, encryption)
@@ -1048,8 +1094,10 @@ func (lm *LinkManager) HandleLinkData(p *Packet) ([]byte, *Link, error) {
 	}
 	// Authenticated: the payload decrypted and its MAC verified, so the
 	// peer holds the session keys. Only now may unencrypted KEEPALIVEs
-	// refresh this link's idle timer (see handleKeepalive).
-	l.MarkAuthenticated()
+	// refresh this link's timers (see handleLinkData). Refreshing
+	// before the decrypt would let anyone who has seen the link_id keep
+	// it alive with garbage.
+	l.NoteInboundTraffic()
 	if cb != nil {
 		cb(plaintext)
 	} else if lm.defaultOnInboundData != nil {

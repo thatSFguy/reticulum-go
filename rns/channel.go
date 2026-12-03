@@ -4,7 +4,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
+	"time"
 )
 
 // SPEC §6.8 — Channel: a continuous, bi-directional, message-typed
@@ -154,10 +156,62 @@ func ParseStreamHeader(payload []byte) (streamID uint16, eof, compressed bool, d
 // ChannelHandler receives one inbound message on a channel.
 type ChannelHandler func(*Channel, ChannelMessage)
 
-// Channel is one link's message-typed stream. Sequence numbers are
-// per-direction: ours counts what we send, and the peer's counter is
-// theirs — they are independent and MUST NOT be validated against each
-// other.
+// SPEC §6.8.4 — Channel windowing and retransmission, mirrored from
+// RNS/Channel.py (class Channel). The window counts envelopes sent but
+// not yet proved; it starts at ChannelWindow, grows by one per proof up
+// to a ceiling that is itself raised after sustained fast or medium
+// RTTs, and shrinks by one per timeout.
+const (
+	ChannelWindow              = 2  // WINDOW, the initial window
+	ChannelWindowMin           = 2  // WINDOW_MIN
+	ChannelWindowMinLimitSlow  = 2  // WINDOW_MIN_LIMIT_SLOW
+	ChannelWindowMinLimitMed   = 5  // WINDOW_MIN_LIMIT_MEDIUM
+	ChannelWindowMinLimitFast  = 16 // WINDOW_MIN_LIMIT_FAST
+	ChannelWindowMaxSlow       = 5  // WINDOW_MAX_SLOW
+	ChannelWindowMaxMedium     = 12 // WINDOW_MAX_MEDIUM
+	ChannelWindowMaxFast       = 48 // WINDOW_MAX_FAST
+	ChannelWindowMax           = ChannelWindowMaxFast
+	ChannelFastRateThreshold   = 10 // FAST_RATE_THRESHOLD
+	ChannelWindowFlexibility   = 4  // WINDOW_FLEXIBILITY
+	ChannelMaxTries            = 5  // _max_tries: transmissions before the link is torn down
+	channelSeqModulus          = 0x10000
+	channelSeqMax              = channelSeqModulus - 1
+	channelRTTFast             = 180 * time.Millisecond  // RTT_FAST
+	channelRTTMedium           = 750 * time.Millisecond  // RTT_MEDIUM
+	channelRTTSlow             = 1450 * time.Millisecond // RTT_SLOW
+	channelMinTimeoutRTTFactor = 25 * time.Millisecond   // the 0.025 floor in _get_packet_timeout_time
+)
+
+// channelFallbackRTT stands in for the link RTT in the retransmit
+// timeout when it has not been measured — a responder link before the
+// initiator's LRRTT, or a hand-built link. Upstream never meets this
+// case (its Channel is only reachable on a link with an RTT); without
+// a fallback the 25ms floor would retransmit almost at once.
+const channelFallbackRTT = 500 * time.Millisecond
+
+// ErrChannelNotReady mirrors upstream's ChannelException
+// ME_LINK_NOT_READY: the window is full (as many envelopes are awaiting
+// proof as the window allows), the link is not active, or the channel
+// was shut down. Send does not block; wait for IsReadyToSend, or retry.
+var ErrChannelNotReady = errors.New("channel not ready to send")
+
+// channelEnvelope is one sent message awaiting its §6.5 proof.
+type channelEnvelope struct {
+	seq    uint16
+	body   []byte // §6.8.1 plaintext; re-encrypted on every send
+	tries  int
+	hashes map[[32]byte]struct{} // every packet_hash it went out under
+	sentAt time.Time
+	to     time.Duration // current proof timeout, measured from sentAt
+	timer  *time.Timer
+	gen    int // bumped on every (re)arm so a stale timer fire is inert
+	done   bool
+}
+
+// Channel is one link's message-typed stream, with upstream's reliable
+// delivery (SPEC §6.8.4). Sequence numbers are per-direction: ours
+// counts what we send, and the peer's counter is theirs — they are
+// independent and MUST NOT be validated against each other.
 type Channel struct {
 	transport *Transport
 	linkID    []byte
@@ -166,13 +220,32 @@ type Channel struct {
 	outSeq   uint16
 	handlers map[uint16]ChannelHandler
 	fallback ChannelHandler
+	closed   bool
+
+	// TX side.
+	txRing       []*channelEnvelope
+	window       int
+	windowMax    int
+	windowMin    int
+	windowFlex   int
+	fastRounds   int
+	mediumRounds int
+
+	// RX side: next expected sequence and envelopes buffered ahead of it.
+	rxNext uint16
+	rxRing []ChannelMessage
 }
 
 // OpenChannel returns the Channel for a link, creating it on first use.
+// The initial window follows the link's RTT at that moment, as
+// upstream's Channel.__init__ does: a link slower than RTT_SLOW gets a
+// fixed window of 1.
 func (t *Transport) OpenChannel(linkID []byte) (*Channel, error) {
-	if t.linkManager.Get(linkID) == nil {
+	l := t.linkManager.Get(linkID)
+	if l == nil {
 		return nil, fmt.Errorf("OpenChannel: unknown link_id %x", linkID)
 	}
+	rtt := l.RTT()
 	key := hexOfBytes(linkID)
 	t.channelMu.Lock()
 	defer t.channelMu.Unlock()
@@ -183,25 +256,55 @@ func (t *Transport) OpenChannel(linkID []byte) (*Channel, error) {
 		return c, nil
 	}
 	c := &Channel{
-		transport: t,
-		linkID:    append([]byte(nil), linkID...),
-		handlers:  map[uint16]ChannelHandler{},
+		transport:  t,
+		linkID:     append([]byte(nil), linkID...),
+		handlers:   map[uint16]ChannelHandler{},
+		window:     ChannelWindow,
+		windowMax:  ChannelWindowMaxSlow,
+		windowMin:  ChannelWindowMin,
+		windowFlex: ChannelWindowFlexibility,
+	}
+	if rtt > channelRTTSlow {
+		c.window, c.windowMax, c.windowMin, c.windowFlex = 1, 1, 1, 1
 	}
 	t.channels[key] = c
 	return c, nil
 }
 
-// CloseChannel forgets a link's channel and its handlers.
+// CloseChannel forgets a link's channel and its handlers, and abandons
+// any envelope still awaiting proof (no further retransmits). The link
+// itself is left open. A link's channel is also closed when the link
+// is torn down.
 func (t *Transport) CloseChannel(linkID []byte) {
 	t.channelMu.Lock()
+	c := t.channels[hexOfBytes(linkID)]
 	delete(t.channels, hexOfBytes(linkID))
 	t.channelMu.Unlock()
+	if c != nil {
+		c.shutdown()
+	}
 }
 
 func (t *Transport) channelFor(linkID []byte) *Channel {
 	t.channelMu.Lock()
 	defer t.channelMu.Unlock()
 	return t.channels[hexOfBytes(linkID)]
+}
+
+// shutdown stops every retransmit timer and empties both rings
+// (upstream's _shutdown / _clear_rings).
+func (c *Channel) shutdown() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	for _, e := range c.txRing {
+		e.done = true
+		if e.timer != nil {
+			e.timer.Stop()
+		}
+	}
+	c.txRing = nil
+	c.rxRing = nil
 }
 
 // Handle registers a handler for one message type, replacing any
@@ -225,7 +328,44 @@ func (c *Channel) HandleDefault(h ChannelHandler) {
 	c.mu.Unlock()
 }
 
-// Send emits one message, assigning the next outbound sequence number.
+// IsReadyToSend reports whether Send would accept a message now: the
+// link is active and fewer envelopes await proof than the window
+// allows (upstream's Channel.is_ready_to_send).
+func (c *Channel) IsReadyToSend() bool {
+	l := c.transport.linkManager.Get(c.linkID)
+	if l == nil || !l.IsActive() {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.closed && len(c.txRing) < c.window
+}
+
+// Window returns the current send window — how many envelopes may
+// await proof at once.
+func (c *Channel) Window() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.window
+}
+
+// Outstanding returns how many sent envelopes still await their proof.
+func (c *Channel) Outstanding() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.txRing)
+}
+
+// Send emits one message, assigning the next outbound sequence number,
+// and tracks it until the peer proves it (SPEC §6.8.4): an unproved
+// envelope is re-encrypted and resent on each timeout, and after
+// ChannelMaxTries transmissions the whole link is torn down, as
+// upstream does.
+//
+// Send never blocks. When the window is full it returns
+// ErrChannelNotReady without consuming a sequence number — upstream's
+// send raises ME_LINK_NOT_READY in the same case. Callers that want to
+// queue should wait on IsReadyToSend.
 func (c *Channel) Send(msgType uint16, data []byte) (uint16, error) {
 	link := c.transport.linkManager.Get(c.linkID)
 	if link == nil {
@@ -233,27 +373,41 @@ func (c *Channel) Send(msgType uint16, data []byte) (uint16, error) {
 	}
 	link.mu.Lock()
 	state := link.State
-	signing, encryption := link.Signing, link.Encryption
 	link.mu.Unlock()
 	if state != LinkActive {
-		return 0, fmt.Errorf("channel send: link is %s, want active", state)
+		return 0, fmt.Errorf("%w: link is %s, want active", ErrChannelNotReady, state)
 	}
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, fmt.Errorf("%w: channel closed", ErrChannelNotReady)
+	}
+	if len(c.txRing) >= c.window {
+		n, w := len(c.txRing), c.window
+		c.mu.Unlock()
+		return 0, fmt.Errorf("%w: %d envelopes awaiting proof, window is %d", ErrChannelNotReady, n, w)
+	}
 	seq := c.outSeq
-	c.outSeq++ // wraps at 65536 by construction (§6.8.1)
-	c.mu.Unlock()
-
 	body, err := PackChannelMessage(ChannelMessage{Type: msgType, Sequence: seq, Data: data})
 	if err != nil {
+		c.mu.Unlock()
 		return 0, err
 	}
-	pkt, err := BuildLinkDataPacket(c.linkID, signing, encryption, body)
-	if err != nil {
-		return 0, err
-	}
-	pkt.Context = ContextChannel
-	if err := c.transport.Broadcast(pkt); err != nil {
+	c.outSeq++ // wraps at 65536 by construction (§6.8.1)
+	env := &channelEnvelope{seq: seq, body: body, hashes: map[[32]byte]struct{}{}}
+	c.txRing = append(c.txRing, env)
+	c.mu.Unlock()
+
+	if err := c.transmit(env); err != nil {
+		// Upstream restores _next_sequence when the outlet did not
+		// transmit, so the peer never sees a gap.
+		c.mu.Lock()
+		c.removeLocked(env)
+		if c.outSeq == seq+1 {
+			c.outSeq = seq
+		}
+		c.mu.Unlock()
 		return 0, err
 	}
 	return seq, nil
@@ -272,7 +426,217 @@ func (c *Channel) SendStream(streamID uint16, data []byte, eof bool) (uint16, er
 	return c.Send(SMTStreamData, append(header, data...))
 }
 
+// linkRTT is the RTT the timeout and window rules read, live, as
+// upstream reads outlet.rtt on every use.
+func (c *Channel) linkRTT() time.Duration {
+	if l := c.transport.linkManager.Get(c.linkID); l != nil {
+		return l.RTT()
+	}
+	return 0
+}
+
+// packetTimeout is upstream's _get_packet_timeout_time:
+// 1.5^(tries−1) × max(rtt × 2.5, 0.025) × (len(tx_ring) + 1.5).
+// Caller holds c.mu.
+func (c *Channel) packetTimeoutLocked(tries int, rtt time.Duration) time.Duration {
+	if rtt <= 0 {
+		rtt = channelFallbackRTT
+	}
+	base := time.Duration(float64(rtt) * 2.5)
+	if base < channelMinTimeoutRTTFactor {
+		base = channelMinTimeoutRTTFactor
+	}
+	return time.Duration(math.Pow(1.5, float64(tries-1)) * float64(base) * (float64(len(c.txRing)) + 1.5))
+}
+
+// transmit (re)sends an envelope. It returns an error only when no
+// packet could be built, never for a broadcast failure (see below).
+// Each attempt is a fresh link DATA packet, context CHANNEL, encrypted
+// anew (upstream's Packet.resend re-packs, so each
+// attempt has its own IV and packet_hash). The hash is registered
+// before the broadcast so a fast proof cannot be missed, and every
+// earlier hash stays registered — a late proof of an earlier attempt
+// still settles the envelope.
+func (c *Channel) transmit(env *channelEnvelope) error {
+	link := c.transport.linkManager.Get(c.linkID)
+	if link == nil {
+		return fmt.Errorf("%w: link %x is gone", ErrChannelNotReady, c.linkID)
+	}
+	link.mu.Lock()
+	state := link.State
+	signing, encryption := link.Signing, link.Encryption
+	rtt := link.rtt
+	link.mu.Unlock()
+	if state != LinkActive {
+		return fmt.Errorf("%w: link is %s, want active", ErrChannelNotReady, state)
+	}
+	pkt, err := BuildLinkDataPacket(c.linkID, signing, encryption, env.body)
+	if err != nil {
+		return err
+	}
+	pkt.Context = ContextChannel
+	hashable, err := pkt.HashablePart()
+	if err != nil {
+		return err
+	}
+	h := sha256SumLen32(hashable)
+
+	c.mu.Lock()
+	if c.closed || env.done {
+		c.mu.Unlock()
+		return fmt.Errorf("%w: channel closed", ErrChannelNotReady)
+	}
+	env.hashes[h] = struct{}{}
+	env.tries++
+	env.sentAt = time.Now()
+	c.armLocked(env, c.packetTimeoutLocked(env.tries, rtt))
+	// _update_packet_timeouts: a longer ring lengthens every
+	// outstanding envelope's timeout; never shortens one.
+	for _, e := range c.txRing {
+		if e == env || e.done {
+			continue
+		}
+		if to := c.packetTimeoutLocked(e.tries, rtt); to > e.to {
+			c.armLocked(e, to)
+		}
+	}
+	c.mu.Unlock()
+
+	// A broadcast failure is not a send failure: the envelope is armed
+	// and stays in the ring, so the retransmit timer retries it, and
+	// only ChannelMaxTries unproved transmissions end the link.
+	// Reporting it to Send's caller instead would roll back a sequence
+	// number that may already have reached the peer on another
+	// interface — the next message would reuse it and be dropped there
+	// as a duplicate.
+	if err := c.transport.Broadcast(pkt); err != nil {
+		logAt(c.transport.logger, LogWarn, "channel send of envelope %d on link %x: %v (will retry)", env.seq, c.linkID[:4], err)
+	}
+	return nil
+}
+
+// armLocked (re)starts an envelope's proof timer for timeout `to`,
+// measured from its last transmission. Caller holds c.mu.
+func (c *Channel) armLocked(env *channelEnvelope, to time.Duration) {
+	env.to = to
+	env.gen++
+	gen := env.gen
+	if env.timer != nil {
+		env.timer.Stop()
+	}
+	wait := time.Until(env.sentAt.Add(to))
+	if wait < 0 {
+		wait = 0
+	}
+	env.timer = time.AfterFunc(wait, func() { c.onTimeout(env, gen) })
+}
+
+// onTimeout is upstream's _packet_timeout: resend and shrink the
+// window, or — after ChannelMaxTries transmissions — tear the link
+// down (RNS/Channel.py:459-476, outlet.timed_out → link.teardown()).
+func (c *Channel) onTimeout(env *channelEnvelope, gen int) {
+	c.mu.Lock()
+	if env.done || env.gen != gen || c.closed {
+		c.mu.Unlock()
+		return
+	}
+	if env.tries >= ChannelMaxTries {
+		c.mu.Unlock()
+		logAt(c.transport.logger, LogError, "channel on link %x: envelope %d unproved after %d tries, tearing down link (SPEC §6.8.4)",
+			c.linkID[:4], env.seq, env.tries)
+		c.transport.CloseChannel(c.linkID)
+		// upstream's timed_out() is link.teardown(): a deliberate local
+		// close, reported by role (§6.7.4), and the peer is told.
+		c.transport.TeardownLink(c.linkID)
+		return
+	}
+	if c.window > c.windowMin {
+		c.window--
+		if c.windowMax > c.windowMin+c.windowFlex {
+			c.windowMax--
+		}
+	}
+	c.mu.Unlock()
+	if err := c.transmit(env); err != nil {
+		logAt(c.transport.logger, LogInfo, "channel resend of envelope %d on link %x: %v", env.seq, c.linkID[:4], err)
+	}
+}
+
+// removeLocked drops an envelope from the TX ring and stops its timer.
+// Caller holds c.mu.
+func (c *Channel) removeLocked(env *channelEnvelope) bool {
+	env.done = true
+	if env.timer != nil {
+		env.timer.Stop()
+	}
+	for i, e := range c.txRing {
+		if e == env {
+			c.txRing = append(c.txRing[:i], c.txRing[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// packetDelivered settles the envelope whose packet_hash a verified
+// link proof names, and grows the window (upstream's _packet_tx_op on
+// delivery). Returns false if no envelope on this channel went out
+// under that hash — the proof is for something else.
+func (c *Channel) packetDelivered(packetHash []byte) bool {
+	if len(packetHash) != 32 {
+		return false
+	}
+	var h [32]byte
+	copy(h[:], packetHash)
+	rtt := c.linkRTT()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var env *channelEnvelope
+	for _, e := range c.txRing {
+		if _, ok := e.hashes[h]; ok {
+			env = e
+			break
+		}
+	}
+	if env == nil || !c.removeLocked(env) {
+		return false
+	}
+	if c.window < c.windowMax {
+		c.window++
+	}
+	if rtt != 0 {
+		if rtt > channelRTTFast {
+			c.fastRounds = 0
+			if rtt > channelRTTMedium {
+				c.mediumRounds = 0
+			} else {
+				c.mediumRounds++
+				if c.windowMax < ChannelWindowMaxMedium && c.mediumRounds == ChannelFastRateThreshold {
+					c.windowMax = ChannelWindowMaxMedium
+					c.windowMin = ChannelWindowMinLimitMed
+				}
+			}
+		} else {
+			c.fastRounds++
+			if c.windowMax < ChannelWindowMaxFast && c.fastRounds == ChannelFastRateThreshold {
+				c.windowMax = ChannelWindowMaxFast
+				c.windowMin = ChannelWindowMinLimitFast
+			}
+		}
+	}
+	return true
+}
+
 // dispatch delivers an inbound message to its handler.
+//
+// A message with no handler (and no default) still consumes its
+// sequence number: it is dropped AFTER the receive window advanced
+// past it. Upstream instead raises ME_NOT_REGISTERED inside _receive
+// before the envelope is buffered, so its next-expected sequence never
+// moves and every later message on that channel is lost. That is a
+// receiver-local behaviour with nothing on the wire to match, and
+// copying it would let one unknown message type silence a channel.
 func (c *Channel) dispatch(m ChannelMessage) {
 	c.mu.Lock()
 	h, ok := c.handlers[m.Type]
@@ -285,7 +649,78 @@ func (c *Channel) dispatch(m ChannelMessage) {
 	}
 }
 
-// handleChannel routes an inbound §6.8 message.
+// receive applies upstream's receive window (RNS/Channel.py _receive,
+// :357-391) and returns the messages now deliverable, in order:
+//
+//   - behind the next expected sequence (allowing for the 16-bit wrap)
+//     — a duplicate of something already delivered — is dropped;
+//   - more than ChannelWindowMax ahead is dropped;
+//   - otherwise it is buffered (once) and every contiguous envelope from
+//     the next expected sequence on is released.
+//
+// The receiver never asks for a retransmit: the packet was already
+// proved, and the sender's own timeout fills any gap.
+func (c *Channel) receive(m ChannelMessage) []ChannelMessage {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	seq, next := int(m.Sequence), int(c.rxNext)
+	if seq < next {
+		overflow := (next + ChannelWindowMax) % channelSeqModulus
+		if overflow >= next || seq > overflow {
+			return nil
+		}
+	} else if seq > next+ChannelWindowMax {
+		return nil
+	}
+
+	// _emplace_envelope: dedup, then sorted insert where a sequence
+	// that has wrapped past 0 sorts after the ones still below 65536.
+	inserted := false
+	for i, e := range c.rxRing {
+		if int(e.Sequence) == seq {
+			return nil
+		}
+		if seq < int(e.Sequence) && !(next-seq > channelSeqMax/2) {
+			c.rxRing = append(c.rxRing[:i], append([]ChannelMessage{m}, c.rxRing[i:]...)...)
+			inserted = true
+			break
+		}
+	}
+	if !inserted {
+		c.rxRing = append(c.rxRing, m)
+	}
+
+	var ready []ChannelMessage
+	for {
+		idx := -1
+		for i, e := range c.rxRing {
+			if e.Sequence == c.rxNext {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			break
+		}
+		ready = append(ready, c.rxRing[idx])
+		c.rxRing = append(c.rxRing[:idx], c.rxRing[idx+1:]...)
+		c.rxNext++ // wraps at 65536
+	}
+	return ready
+}
+
+// handleChannel routes an inbound §6.8 message: decrypt, PROVE, then
+// order and dispatch.
+//
+// The proof comes before the channel looks at the sequence, whatever
+// the destination's proof strategy (SPEC §6.8.4, RNS/Link.py:1269-1277),
+// so the sender sees an envelope as delivered even if we then drop it
+// as a duplicate or out of window. Without the proof an upstream sender
+// resends every message until its fifth try and then tears the link
+// down.
 func (t *Transport) handleChannel(p *Packet) {
 	l := t.linkManager.Get(p.DestHash)
 	if l == nil {
@@ -294,7 +729,21 @@ func (t *Transport) handleChannel(p *Packet) {
 	}
 	l.mu.Lock()
 	signing, encryption := l.Signing, l.Encryption
+	active := l.State == LinkActive
 	l.mu.Unlock()
+	if !active {
+		return
+	}
+
+	c := t.channelFor(p.DestHash)
+	if c == nil {
+		// No channel opened on this link, so nothing is listening.
+		// Upstream behaves the same way, and does not prove the packet
+		// either (RNS/Link.py:1270-1271): a Channel exists only once the
+		// application asks for one.
+		logAt(t.logger, LogInfo, "channel packet on link %x with no channel open", p.DestHash[:4])
+		return
+	}
 
 	plaintext, err := LinkTokenDecrypt(p.Data, signing, encryption)
 	if err != nil {
@@ -302,20 +751,16 @@ func (t *Transport) handleChannel(p *Packet) {
 		return
 	}
 	l.NoteInboundTraffic()
+	t.proveLinkPacket(l, p)
+
 	m, err := ParseChannelMessage(plaintext)
 	if err != nil {
 		logAt(t.logger, LogInfo, "channel parse: %v", err)
 		return
 	}
-	c := t.channelFor(p.DestHash)
-	if c == nil {
-		// No channel opened on this link, so nothing is listening.
-		// Upstream behaves the same way: a Channel exists only once the
-		// application asks for one.
-		logAt(t.logger, LogInfo, "channel message type 0x%04x on link %x with no channel open", m.Type, p.DestHash[:4])
-		return
+	for _, ready := range c.receive(m) {
+		c.dispatch(ready)
 	}
-	c.dispatch(m)
 }
 
 func hexOfBytes(b []byte) string {
