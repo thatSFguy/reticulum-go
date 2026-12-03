@@ -63,7 +63,7 @@ func TestGeneratePropagationStamp(t *testing.T) {
 	if len(stamp) != StampSize {
 		t.Fatalf("stamp length = %d, want %d", len(stamp), StampSize)
 	}
-	wb, err := stampWorkblock(transientID[:], workblockExpandRoundsPN)
+	wb, err := nonExpandedWorkblock(transientID[:])
 	if err != nil {
 		t.Fatal(err)
 	}

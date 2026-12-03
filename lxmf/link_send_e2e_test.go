@@ -82,7 +82,7 @@ func newTwoNodeFixture(t *testing.T) *twoNodeFixture {
 
 	mustAnnounce := func(tr *rns.Transport, id *rns.Identity) {
 		appData, _ := rns.EncodeLXMFAppData([]byte(""), nil)
-		pkt, err := rns.BuildAnnounce(id, FullName(), appData, nil)
+		pkt, err := testAnnounce(id, FullName(), appData, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -765,7 +765,7 @@ func drainInterface(c *crossInterface) {
 func plantKnown(t *testing.T, tr *rns.Transport, id *rns.Identity, destHash []byte) {
 	t.Helper()
 	appData, _ := rns.EncodeLXMFAppData([]byte(""), nil)
-	pkt, err := rns.BuildAnnounce(id, FullName(), appData, nil)
+	pkt, err := testAnnounce(id, FullName(), appData, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

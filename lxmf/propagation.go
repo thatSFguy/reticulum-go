@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/vmihailenco/msgpack/v5"
@@ -19,17 +20,25 @@ import (
 // mail.
 
 // PropagationNodeInfo is the parsed lxmf.propagation announce app_data
-// (SPEC §5.8.5) — a strict 7-element msgpack array. Element [6]
+// (SPEC §5.8.5): at least 7 elements, 8 since LXMF 1.3. Element [6]
 // (operator metadata dict) is intentionally not surfaced; nothing in the
 // send path needs it.
+//
+// Costs are fractional since LXMF 1.3. The int fields are whole bits,
+// rounded UP — what [5] carries — and the Exact fields are the real
+// costs, from [7] when the node announces it and from [5] otherwise.
 type PropagationNodeInfo struct {
 	Timebase           int64 // [1] node clock, unix seconds
 	Enabled            bool  // [2] accepting messages right now?
 	PerTransferLimitKB int64 // [3] per-transfer cap in KB (0 = unlimited)
 	PerSyncLimitKB     int64 // [4] per-sync incoming cap in KB
-	StampCost          int   // [5][0] PoW cost required on submitted messages (0 = none)
-	StampCostFlex      int   // [5][1] tolerance below StampCost still accepted
-	PeeringCost        int   // [5][2] PoW cost for node-to-node peering keys
+	StampCost          int   // ceil of the PoW cost required on submitted messages (0 = none)
+	StampCostFlex      int   // ceil of the tolerance below StampCost still accepted
+	PeeringCost        int   // ceil of the PoW cost for node-to-node peering keys
+
+	ExactStampCost     float64 // [7][0] / [5][0]
+	ExactStampCostFlex float64 // [7][1] / [5][1]: the node accepts stamps worth ≥ max(0, cost − flex)
+	ExactPeeringCost   float64 // [7][2] / [5][2]
 }
 
 // maxAnnouncedLimitKB clamps announced transfer/sync limits (1 GiB).
@@ -42,12 +51,24 @@ const maxAnnouncedLimitKB = 1 << 20
 // message text.
 var ErrPropagationAppData = errors.New("invalid lxmf.propagation announce app_data")
 
+// PropagationLinkCost is LXMRouter.PROPAGATION_LINK_COST: the link-request
+// stamp cost an LXMF propagation node requires and announces (SPEC
+// §6.1.1, §4.7). Equal to DeliveryLinkCost.
+const PropagationLinkCost = 3.25
+
 // ParsePropagationNodeAppData decodes the §5.8.5 announce payload,
-// mirroring upstream pn_announce_data_is_valid: exactly 7 elements with
-// type-correct positions. Element [5] MUST be a 3-element list — the
-// spec calls out misparsing it as a single integer as the most common
-// interop break, so we reject that shape explicitly rather than
-// tolerating it.
+// mirroring upstream pn_announce_data_is_valid: at least 7 elements with
+// type-correct positions — LXMF 1.3 nodes announce 8, and a reader that
+// insists on 7 rejects all of them. Element [5] MUST be a 3-element list
+// of numbers, int or float — the spec calls out misparsing it as a
+// single integer as the most common interop break, so we reject that
+// shape explicitly rather than tolerating it. An eighth element, when
+// present, must be a 3-element list of numbers too, and is preferred:
+// it carries the fractional costs [5] rounds up.
+//
+// We do not require the PN_META_IMPL_NAME / PN_META_VERSION keys LXMF
+// 1.3.2 checks for in [6]: upstream nodes have carried both since LXMF
+// 1.2, and we are a client choosing where to submit, not a peer.
 func ParsePropagationNodeAppData(appData []byte) (*PropagationNodeInfo, error) {
 	if len(appData) == 0 {
 		return nil, fmt.Errorf("%w: empty", ErrPropagationAppData)
@@ -56,8 +77,8 @@ func ParsePropagationNodeAppData(appData []byte) (*PropagationNodeInfo, error) {
 	if err := safeUnmarshal(appData, &elems); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPropagationAppData, err)
 	}
-	if len(elems) != 7 {
-		return nil, fmt.Errorf("%w: %d elements, want 7", ErrPropagationAppData, len(elems))
+	if len(elems) < 7 {
+		return nil, fmt.Errorf("%w: %d elements, want at least 7", ErrPropagationAppData, len(elems))
 	}
 
 	info := &PropagationNodeInfo{}
@@ -88,21 +109,55 @@ func ParsePropagationNodeAppData(appData []byte) (*PropagationNodeInfo, error) {
 		info.PerSyncLimitKB = maxAnnouncedLimitKB
 	}
 
+	ceilCosts, err := decodeCostTriple(elems[5])
+	if err != nil {
+		return nil, fmt.Errorf("%w: element [5]: %v", ErrPropagationAppData, err)
+	}
+	exact := ceilCosts
+	// TODO upstream: "Transitional mechanism, remove after 1.6.2" — [7]
+	// is expected to disappear once [5] carries the fractional costs.
+	if len(elems) > 7 {
+		if exact, err = decodeCostTriple(elems[7]); err != nil {
+			return nil, fmt.Errorf("%w: element [7]: %v", ErrPropagationAppData, err)
+		}
+	}
+	for i, c := range exact {
+		// Upstream's get_outbound_propagation_cost clamps to
+		// 0..STAMP_COST_CAP.
+		exact[i] = math.Max(0, math.Min(c, rns.StampCostCap))
+	}
+	info.ExactStampCost, info.ExactStampCostFlex, info.ExactPeeringCost = exact[0], exact[1], exact[2]
+	info.StampCost = int(math.Ceil(exact[0]))
+	info.StampCostFlex = int(math.Ceil(exact[1]))
+	info.PeeringCost = int(math.Ceil(exact[2]))
+	return info, nil
+}
+
+// decodeCostTriple decodes a §5.8.5 cost list: exactly three numbers,
+// int or float, nil read as 0.
+func decodeCostTriple(raw msgpack.RawMessage) ([3]float64, error) {
+	var out [3]float64
 	var costs []msgpack.RawMessage
-	if err := safeUnmarshal(elems[5], &costs); err != nil {
-		return nil, fmt.Errorf("%w: element [5] must be a 3-element list, not a scalar: %v", ErrPropagationAppData, err)
+	if err := safeUnmarshal(raw, &costs); err != nil {
+		return out, fmt.Errorf("must be a 3-element list, not a scalar: %v", err)
 	}
 	if len(costs) != 3 {
-		return nil, fmt.Errorf("%w: element [5] has %d entries, want 3", ErrPropagationAppData, len(costs))
+		return out, fmt.Errorf("has %d entries, want 3", len(costs))
 	}
-	for i, dst := range []*int{&info.StampCost, &info.StampCostFlex, &info.PeeringCost} {
-		var v int64
-		if err := decodeOptionalInt(costs[i], &v); err != nil {
-			return nil, fmt.Errorf("%w: element [5][%d]: %v", ErrPropagationAppData, i, err)
+	for i, c := range costs {
+		if len(c) == 0 || (len(c) == 1 && c[0] == msgpackNil) {
+			continue
 		}
-		*dst = int(v)
+		var f float64
+		if err := safeUnmarshal(c, &f); err != nil {
+			return out, fmt.Errorf("entry %d: %v", i, err)
+		}
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return out, fmt.Errorf("entry %d: non-finite %v", i, f)
+		}
+		out[i] = f
 	}
-	return info, nil
+	return out, nil
 }
 
 // decodeOptionalInt decodes a msgpack numeric, treating nil as 0. Older

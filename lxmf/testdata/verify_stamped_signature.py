@@ -3,7 +3,7 @@
 Reads {"body_hex", "sender_pub_hex", "stamp_cost"} on stdin, prints a
 JSON verdict. Driven by msgpack_canonical_interop_test.go under
 `-tags interop_python`; run in a venv pinned to
-reticulum-specifications/tools/requirements.txt (rns==1.5.0 lxmf==1.1.1).
+reticulum-specifications/tools/requirements.txt (rns==1.6.2 lxmf==1.3.2).
 
 This is the only admissible proof that our canonical encoding is right
 (CLAUDE.md cardinal rule 3). LXMessage.unpack_from_bytes performs the
@@ -17,7 +17,7 @@ import sys
 import tempfile
 
 import RNS
-from LXMF import LXMessage
+from LXMF import LXMessage, LXStamper
 
 inp = json.load(sys.stdin)
 body = bytes.fromhex(inp["body_hex"])
@@ -43,6 +43,10 @@ try:
         with contextlib.redirect_stdout(sys.stderr):
             out["stamp_valid"] = bool(msg.validate_stamp(cost))
         out["stamp_value"] = msg.stamp_value
+        # The LXMF 1.3.2 form specifically: the message_id itself as the
+        # workblock (validate_stamp would also accept the legacy one).
+        out["stamp_valid_ne"] = bool(LXStamper.stamp_valid(
+            msg.stamp, cost, LXStamper.stamp_workblock(msg.message_id, no_expand=True)))
 except Exception as e:
     out["error"] = f"{type(e).__name__}: {e}"
 

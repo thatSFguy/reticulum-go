@@ -1,6 +1,7 @@
 package rns
 
 import (
+	"encoding/hex"
 	"bytes"
 	"encoding/json"
 	"testing"
@@ -199,20 +200,26 @@ func TestRandomHashTimestamp(t *testing.T) {
 }
 
 func TestEncodeLXMFAppDataEmitsBinNotStr(t *testing.T) {
-	// SPEC §4.3 wire example: display_name = "Reticulum5", stamp_cost = nil
-	//   0x92                fixarray, 2 elements
-	//   0xc4 0x0a           bin8, length 10
-	//   "Reticulum5"        10 bytes ASCII
-	//   0xc0                nil
+	// SPEC §4.3 wire examples (LXMF 1.3 four-element form), display_name
+	// "Reticulum5":
+	//   94                  fixarray, 4 elements
+	//   c4 0a "Reticulum5"  bin8, length 10
+	//   c0 | 09             [1] ceil(stamp_cost) or nil
+	//   91 00               [2] [SF_COMPRESSION]
+	//   c0 | cb 4021..      [3] float64 stamp_cost or nil
 	got, err := EncodeLXMFAppData([]byte("Reticulum5"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []byte{0x92, 0xc4, 0x0a}
-	want = append(want, "Reticulum5"...)
-	want = append(want, 0xc0)
-	if !bytes.Equal(got, want) {
-		t.Errorf("LXMF app_data wire bytes mismatch\n got %x\nwant %x", got, want)
+	if want := "94c40a5265746963756c756d35c09100c0"; hex.EncodeToString(got) != want {
+		t.Errorf("LXMF app_data wire bytes mismatch\n got %x\nwant %s", got, want)
+	}
+	got, err = EncodeLXMFAppDataCost([]byte("Reticulum5"), 8.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "94c40a5265746963756c756d35099100cb4021000000000000"; hex.EncodeToString(got) != want {
+		t.Errorf("LXMF app_data with cost 8.5\n got %x\nwant %s", got, want)
 	}
 }
 
@@ -319,8 +326,14 @@ func TestDecodeLXMFAppDataStampCost(t *testing.T) {
 		// means "no stamp required", not a malformed announce
 		// (LXMF/LXMRouter.py:385-386).
 		{"negative means no stamp", []byte{0x92, 0xc4, 0x01, 'n', 0xff}, 0},
-		// 254 is the largest value set_inbound_stamp_cost accepts.
-		{"upper bound accepted", []byte{0x92, 0xc4, 0x01, 'n', 0xcc, 0xfe}, 254},
+		// 99.x rounded up is the largest [1] a conformant peer emits.
+		{"upper bound accepted", []byte{0x92, 0xc4, 0x01, 'n', 0x64 - 1}, 99},
+		// LXMF 1.3: element [3] carries the fractional cost and wins;
+		// we round it up.
+		{"4-element prefers [3]", []byte{0x94, 0xc4, 0x01, 'n', 0x09, 0x91, 0x00, 0xcb, 0x40, 0x21, 0, 0, 0, 0, 0, 0}, 9},
+		{"4-element [3] nil falls back to [1]", []byte{0x94, 0xc4, 0x01, 'n', 0x05, 0x91, 0x00, 0xc0}, 5},
+		// Forward compat: a float in [1] once [3] is dropped.
+		{"float in [1]", []byte{0x92, 0xc4, 0x01, 'n', 0xcb, 0x40, 0x0a, 0, 0, 0, 0, 0, 0}, 4},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got, err := DecodeLXMFAppDataStampCost(c.in)
@@ -345,9 +358,10 @@ func TestDecodeLXMFAppDataStampCostRejectsGarbage(t *testing.T) {
 	}{
 		// [bin "n", str "high"] — element [1] is text, not an integer.
 		{"stamp_cost is a string", []byte{0x92, 0xc4, 0x01, 'n', 0xa4, 'h', 'i', 'g', 'h'}},
-		// 255 is where upstream's setter returns False, so no conformant
-		// peer announces it (LXMF/LXMRouter.py:387-389).
-		{"stamp_cost at the upstream refusal point", []byte{0x92, 0xc4, 0x01, 'n', 0xcc, 0xff}},
+		// STAMP_COST_CAP (100) is where upstream's setter refuses, so no
+		// conformant peer announces it in [3]; nor 101 rounded into [1].
+		{"stamp_cost at the upstream refusal point", []byte{0x92, 0xc4, 0x01, 'n', 0x65}},
+		{"NaN in [3]", []byte{0x94, 0xc4, 0x01, 'n', 0x09, 0x91, 0x00, 0xcb, 0x7f, 0xf8, 0, 0, 0, 0, 0, 1}},
 		// uint64 max, reached by the fuzzer through a uint64 envelope.
 		{"absurd stamp_cost", []byte{0x92, 0xc4, 0x01, 'n', 0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
 	} {

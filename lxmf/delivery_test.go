@@ -91,7 +91,7 @@ func TestEndToEndRoundTripBetweenTwoDeliveries(t *testing.T) {
 	mustAnnounce := func(t *testing.T, tr *rns.Transport, id *rns.Identity) {
 		t.Helper()
 		appData, _ := rns.EncodeLXMFAppData([]byte(""), nil)
-		pkt, err := rns.BuildAnnounce(id, FullName(), appData, nil)
+		pkt, err := testAnnounce(id, FullName(), appData, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

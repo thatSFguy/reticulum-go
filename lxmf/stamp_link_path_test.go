@@ -40,7 +40,7 @@ func TestInboundStampPolicyOverLink(t *testing.T) {
 			// before any stamp logic runs.
 			body, _, err := SignAndPackDirectStamped(f.alice,
 				f.alice.DestinationHashFor(FullName()), f.delB.Hash(),
-				nil, []byte("link policy"), nil, StampOptions{Cost: c.stampCost})
+				nil, []byte("link policy"), nil, StampOptions{Cost: float64(c.stampCost)})
 			if err != nil {
 				t.Fatal(err)
 			}

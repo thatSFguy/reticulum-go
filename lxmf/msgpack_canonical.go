@@ -46,3 +46,14 @@ func canonicalMarshal(v any) ([]byte, error) {
 	}
 	return buf.Bytes(), nil
 }
+
+// CanonicalMarshal is canonicalMarshal for callers outside this package:
+// it returns the exact bytes LXMF puts on the wire for v (SPEC §5.6.1).
+//
+// Use it whenever a size, hash or padding computation must agree with the
+// wire, for instance padding a fields map so every message is one length.
+// msgpack.Marshal is not a substitute: it widens any integer whose Go
+// type is wider than its value (uint64 is always 9 bytes), so lengths
+// measured with it drift from what is sent. Semaphore's constant-size
+// pings broke in exactly that way.
+func CanonicalMarshal(v any) ([]byte, error) { return canonicalMarshal(v) }

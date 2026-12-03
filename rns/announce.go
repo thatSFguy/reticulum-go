@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 	"unicode/utf8"
 
@@ -350,29 +351,50 @@ func buildAnnounceSignedData(destHash, pubKey, nameHash, randomHash, ratchetPub,
 	return out
 }
 
-// EncodeLXMFAppData builds the msgpack app_data blob for an lxmf.delivery
-// announce per SPEC §4.3:
+// EncodeLXMFAppData builds the msgpack app_data for an lxmf.delivery
+// announce with a whole-number stamp cost. See EncodeLXMFAppDataCost.
+func EncodeLXMFAppData(displayName []byte, stampCost *int) ([]byte, error) {
+	if stampCost == nil {
+		return EncodeLXMFAppDataCost(displayName, 0)
+	}
+	return EncodeLXMFAppDataCost(displayName, float64(*stampCost))
+}
+
+// EncodeLXMFAppDataCost builds the msgpack app_data for an lxmf.delivery
+// announce in the LXMF 1.3 four-element form (SPEC §4.3):
 //
-//	[display_name_bytes (msgpack bin), stamp_cost (int or nil)]
+//	[display_name (bin), ceil(stamp_cost) | nil, [SF_COMPRESSION], stamp_cost (float64) | nil]
+//
+// Element [3] carries the real, possibly fractional cost quantized to
+// 1/256; element [1] carries it rounded up for LXMF ≤ 1.2 readers, which
+// only look there. A cost below 1 announces none, as upstream's
+// set_inbound_stamp_cost stores it; costs are capped below StampCostCap.
 //
 // display_name MUST be encoded as msgpack `bin` type — encoders that
 // emit msgpack `str` will produce app_data that upstream parsers reject
-// (SPEC §9.3).
-func EncodeLXMFAppData(displayName []byte, stampCost *int) ([]byte, error) {
-	// vmihailenco/msgpack/v5 encodes Go []byte as msgpack bin and Go nil
-	// as msgpack nil, which is exactly what we want.
-	var stampField any
-	if stampCost != nil {
-		stampField = *stampCost
+// (SPEC §9.3). RNS appends its §4.7 stamp trailer after this array when
+// the announce is built.
+func EncodeLXMFAppDataCost(displayName []byte, stampCost float64) ([]byte, error) {
+	var ceilField, exactField any
+	if stampCost >= 1 {
+		if stampCost >= StampCostCap {
+			return nil, fmt.Errorf("stamp_cost %v must be below %d", stampCost, StampCostCap)
+		}
+		q := QuantizeStampCost(stampCost)
+		ceilField = int(math.Ceil(q))
+		exactField = q // float64: always msgpack float64 (0xcb), as umsgpack packs a Python float
 	}
 	// The slice element type must be `any` so the encoder picks per-element
-	// types instead of an array-typed homogeneous encoding.
-	// app_data is covered by the §4.2 announce signature we produce,
-	// so canonical encoding is not load-bearing here — stampCost is a
-	// Go *int and already encodes compactly. Kept uniform with every
-	// other emit site; see rns/msgpack_canonical.go.
-	return canonicalMarshal([]any{displayName, stampField})
+	// types instead of an array-typed homogeneous encoding. app_data is
+	// covered by the §4.2 announce signature we produce, so canonical
+	// encoding is not load-bearing here; kept uniform with every other
+	// emit site (rns/msgpack_canonical.go).
+	return canonicalMarshal([]any{displayName, ceilField, []any{lxmfSFCompression}, exactField})
 }
+
+// lxmfSFCompression is LXMF.SF_COMPRESSION, the only defined
+// supported-functionality flag (SPEC §4.3).
+const lxmfSFCompression = 0x00
 
 // DecodeLXMFAppDataDisplayName extracts the display_name from an LXMF
 // announce app_data.
@@ -458,21 +480,36 @@ func LXMFDisplayNameFromAnnounce(a *Announce) []byte {
 	return name
 }
 
-// DecodeLXMFAppDataStampCost extracts the stamp_cost an LXMF delivery
-// destination announces in element [1] of its app_data (SPEC §4.3 /
-// §5.7.4) — "you must do this much proof-of-work to message me".
+// DecodeLXMFAppDataStampCost is DecodeLXMFAppDataStampCostExact rounded
+// UP to a whole number of bits. A stamp that clears ceil(c) also clears
+// c, so grinding to it over-pays by under one bit and is never refused.
+func DecodeLXMFAppDataStampCost(data []byte) (int, error) {
+	c, err := DecodeLXMFAppDataStampCostExact(data)
+	if err != nil {
+		return 0, err
+	}
+	return int(math.Ceil(c)), nil
+}
+
+// DecodeLXMFAppDataStampCostExact extracts the stamp cost an LXMF
+// delivery destination announces (SPEC §4.3 / §5.7.4) — "you must do this
+// much proof-of-work to message me" — as upstream's
+// stamp_cost_from_app_data reads it: element [3] when the array has one
+// and it is a number (LXMF 1.3+, fractional), element [1] otherwise.
+// Element [1] is accepted as int OR float, since upstream plans to move
+// the fractional cost there and drop [3].
 //
 // Returns 0 for every shape that carries no demand: empty app_data, the
-// legacy raw-UTF8 display-name form, a 1-element array, or an explicit
-// msgpack nil. Those are indistinguishable in effect and all mean "no
-// stamp required".
+// legacy raw-UTF8 display-name form, a 1-element array, an explicit
+// msgpack nil, or a cost below 1 (upstream's setter stores those as
+// None).
 //
-// An element [1] that is present but not a non-negative integer is an
-// error rather than a silent 0: the peer is announcing something about
-// its stamp policy that we failed to understand, and treating that as
-// "no stamp" is how a sender ends up silently dropped by a recipient
-// that enforces stamps (§5.7.4).
-func DecodeLXMFAppDataStampCost(data []byte) (int, error) {
+// A cost that is present but not a number, not finite, or at or above
+// StampCostCap is an error rather than a silent 0: the peer is announcing
+// something about its stamp policy that we failed to understand, and
+// treating that as "no stamp" is how a sender ends up silently dropped by
+// a recipient that enforces stamps (§5.7.4).
+func DecodeLXMFAppDataStampCostExact(data []byte) (float64, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
@@ -484,48 +521,70 @@ func DecodeLXMFAppDataStampCost(data []byte) (int, error) {
 	if len(arr) < 2 {
 		return 0, nil
 	}
+	field := arr[1]
+	if len(arr) > 3 && isMsgpackNumber(arr[3]) {
+		field = arr[3]
+	}
 	// A nil element decodes to an empty RawMessage under this msgpack
 	// library, so both shapes mean "announced, but no demand".
-	if len(arr[1]) == 0 || arr[1][0] == msgpackNilByte {
+	if len(field) == 0 || field[0] == msgpackNilByte {
 		return 0, nil
 	}
-	var cost int64
-	if err := safeUnmarshalAnnounce(arr[1], &cost); err != nil {
-		return 0, fmt.Errorf("app_data: stamp_cost is not an integer: %w", err)
+	cost, err := decodeMsgpackNumber(field)
+	if err != nil {
+		return 0, fmt.Errorf("app_data: stamp_cost: %w", err)
 	}
-	// A uint64 envelope holding more than MaxInt64 wraps to a negative
-	// int64 — 0xcf ff..ff arrives as -1 — which the "< 1 means no stamp"
-	// rule below would read as a peer politely asking for nothing,
-	// silently swallowing a malformed announce. The type byte is the only
-	// reliable discriminator: decoding into uint64 instead does not help,
-	// because this library wraps a negative fixint the other way just as
-	// happily. Found by FuzzDecodeLXMFAppDataStampCost.
-	if arr[1][0] == msgpackUint64Code && cost < 0 {
-		return 0, fmt.Errorf("app_data: stamp_cost %d exceeds the %d upstream accepts",
-			uint64(cost), maxAnnouncedStampCost)
-	}
-	// Range per upstream's own setter, LXMRouter.set_inbound_stamp_cost
-	// (LXMF/LXMRouter.py:384-390), which is the only way a conformant peer
-	// arrives at the value it announces (SPEC §4.3):
-	//
-	//	cost < 1    -> stored as None, i.e. no stamp required
-	//	1..254      -> accepted
-	//	cost >= 255 -> REJECTED; the destination keeps its previous cost
-	//
-	// So a negative cost is not malformed — upstream reads it as "no
-	// stamp" — while anything at or above 255 cannot come from a peer
-	// that went through the setter, and is treated as a malformed
-	// announce. (An earlier revision allowed up to 256 on the theory that
-	// a cost is a SHA-256 leading-zero target; that bound is true but
-	// looser than anything upstream will emit.)
+	// Range per upstream's own setter, LXMRouter.set_inbound_stamp_cost,
+	// which is the only way a conformant peer arrives at the value it
+	// announces (SPEC §4.3): below 1 is stored as None (no stamp), and
+	// STAMP_COST_CAP (100) or more is refused. So a negative cost is not
+	// malformed — upstream reads it as "no stamp" — while one at or
+	// above the cap cannot come from a peer that went through the setter.
 	if cost < 1 {
 		return 0, nil
 	}
-	if cost > maxAnnouncedStampCost {
-		return 0, fmt.Errorf("app_data: stamp_cost %d exceeds the %d upstream accepts",
-			cost, maxAnnouncedStampCost)
+	if cost >= StampCostCap {
+		return 0, fmt.Errorf("app_data: stamp_cost %v is not below the %d upstream accepts", cost, StampCostCap)
 	}
-	return int(cost), nil
+	return cost, nil
+}
+
+// isMsgpackNumber reports whether raw is a msgpack int or float.
+func isMsgpackNumber(raw msgpack.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	c := raw[0]
+	return c <= 0x7f || c >= 0xe0 || (c >= 0xca && c <= 0xd3)
+}
+
+// decodeMsgpackNumber decodes a msgpack int or float as float64.
+func decodeMsgpackNumber(raw msgpack.RawMessage) (float64, error) {
+	if !isMsgpackNumber(raw) {
+		return 0, fmt.Errorf("not a number (msgpack 0x%02x)", raw[0])
+	}
+	switch raw[0] {
+	case 0xca, 0xcb:
+		var f float64
+		if err := safeUnmarshalAnnounce(raw, &f); err != nil {
+			return 0, err
+		}
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, fmt.Errorf("non-finite %v", f)
+		}
+		return f, nil
+	case msgpackUint64Code:
+		var u uint64
+		if err := safeUnmarshalAnnounce(raw, &u); err != nil {
+			return 0, err
+		}
+		return float64(u), nil
+	}
+	var i int64
+	if err := safeUnmarshalAnnounce(raw, &i); err != nil {
+		return 0, err
+	}
+	return float64(i), nil
 }
 
 // msgpackNilByte is the msgpack format byte for nil.
@@ -534,10 +593,11 @@ const msgpackNilByte = 0xc0
 // msgpackUint64Code is the msgpack type byte for a uint64 envelope.
 const msgpackUint64Code = 0xcf
 
-// maxAnnouncedStampCost is the largest stamp_cost a conformant peer can
-// announce: upstream's set_inbound_stamp_cost refuses anything >= 255
-// (LXMF/LXMRouter.py:387-389), so the accepted range is 1..254.
-const maxAnnouncedStampCost = 254
+// maxAnnouncedStampCost is the largest whole-number stamp_cost a
+// conformant peer can announce: upstream's set_inbound_stamp_cost
+// refuses StampCostCap (100) and above, and element [1] carries a
+// fractional cost rounded up, so 99.x arrives as 100.
+const maxAnnouncedStampCost = StampCostCap
 
 func bytesEqual(a, b []byte) bool {
 	if len(a) != len(b) {
