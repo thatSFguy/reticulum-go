@@ -30,14 +30,23 @@ const (
 // registered under.
 type AllowMode byte
 
+// Values are upstream's RNS/Destination.py:76-78 (SPEC §11.4). They are
+// local policy, never on the wire, but they are kept identical so a
+// mode read from upstream-shaped config or logs means the same thing
+// here. Through v0.9.0 the ALL/LIST values were swapped — anyone persisting
+// the raw byte rather than the named constant must migrate it.
 const (
-	// AllowNone rejects every request — a stub for testing.
+	// AllowNone rejects every request. It is upstream's default when
+	// register_request_handler is called without allow= (RNS/
+	// Destination.py:498), so a handler registered without a mode never
+	// answers.
 	AllowNone AllowMode = 0x00
+	// AllowAll accepts any request arriving on the link (ALLOW_ALL).
+	AllowAll AllowMode = 0x01
 	// AllowList accepts only requesters that have proved an identity
-	// over §6.7.6 LINKIDENTIFY AND whose identity hash is listed.
-	AllowList AllowMode = 0x01
-	// AllowAll accepts any request arriving on the link.
-	AllowAll AllowMode = 0x02
+	// over §6.7.6 LINKIDENTIFY AND whose identity hash is listed
+	// (ALLOW_LIST).
+	AllowList AllowMode = 0x02
 )
 
 var (
