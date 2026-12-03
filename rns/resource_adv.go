@@ -101,7 +101,9 @@ func PackResourceAdv(adv *ResourceAdvertisement) ([]byte, error) {
 //
 // Returns a parsed advertisement on success, or one of:
 //   - ErrResourceADVMalformed for any decode / consistency error
-//   - ErrResourceTooLarge if `t` or `d` exceed MaxAcceptedResourceSize
+//   - ErrResourceTooLarge if `t` exceeds MaxAcceptedResourceSize, `d`
+//     exceeds what `l` segments can carry, or `l` exceeds
+//     MaxAcceptedResourceSegments
 //   - ErrResourceTooManyParts if `n` exceeds MaxAcceptedResourceParts
 //
 // These errors are the spec-recommended early rejection point per the
@@ -169,9 +171,22 @@ func ParseResourceAdv(body []byte) (*ResourceAdvertisement, error) {
 		return nil, fmt.Errorf("%w: %d segments, cap is %d",
 			ErrResourceTooLarge, adv.TotalSegments, MaxAcceptedResourceSegments)
 	}
-	if adv.TransferSize > MaxAcceptedResourceSize || adv.DataSize > MaxAcceptedResourceSize {
-		return nil, fmt.Errorf("%w: t=%d d=%d cap=%d hash=%s",
-			ErrResourceTooLarge, adv.TransferSize, adv.DataSize, MaxAcceptedResourceSize, hex.EncodeToString(adv.Hash[:8]))
+	// `t` describes THIS segment's wire bytes, so one segment's cap
+	// applies whatever `l` says. `d` does not: for a split resource
+	// upstream advertises the TOTAL uncompressed size of every segment,
+	// identically on each one (SPEC §10.4 `d`; RNS/Resource.py
+	// ResourceAdvertisement.__init__ → `self.d = resource.total_size`).
+	// Capping `d` at one segment's size refused every upstream split
+	// resource at its first advertisement. It is bounded by `l` segments'
+	// worth instead — `l` is itself capped above — and each segment's
+	// actual plaintext is bounded in ResourceReceiver.assemble.
+	if adv.TransferSize > MaxAcceptedResourceSize {
+		return nil, fmt.Errorf("%w: t=%d cap=%d hash=%s",
+			ErrResourceTooLarge, adv.TransferSize, MaxAcceptedResourceSize, hex.EncodeToString(adv.Hash[:8]))
+	}
+	if maxD := maxAcceptedDataSize(adv.TotalSegments); adv.DataSize > maxD {
+		return nil, fmt.Errorf("%w: d=%d cap=%d for l=%d hash=%s",
+			ErrResourceTooLarge, adv.DataSize, maxD, adv.TotalSegments, hex.EncodeToString(adv.Hash[:8]))
 	}
 	if adv.NumParts > MaxAcceptedResourceParts {
 		return nil, fmt.Errorf("%w: n=%d cap=%d", ErrResourceTooManyParts, adv.NumParts, MaxAcceptedResourceParts)
@@ -190,9 +205,10 @@ func ParseResourceAdv(body []byte) (*ResourceAdvertisement, error) {
 	// The bomb risk is real and is handled where the spec says to
 	// handle it (§10.4 security callout): the decompressor output is
 	// bounded, not the flag. Two independent limits apply — `d` is
-	// already capped above by MaxAcceptedResourceSize, and assemble
-	// refuses to emit more than `d` bytes, so a sender that lies about
-	// `d` cannot bypass the parse-time check.
+	// already capped above, and assemble refuses to emit more than `d`
+	// bytes (one segment's MaxAcceptedSegmentDataSize for a split
+	// resource), so a sender that lies about `d` cannot bypass the
+	// parse-time check.
 	// Reject metadata-bearing resources (x=1, SPEC §10.2.1). fwdsvc never
 	// sets x, and it does NOT strip the leading `uint24-len ‖ msgpack`
 	// metadata prefix on receive — accepting x=1 would hand that prefix to
@@ -204,4 +220,25 @@ func ParseResourceAdv(body []byte) (*ResourceAdvertisement, error) {
 			ErrResourceADVMalformed)
 	}
 	return &adv, nil
+}
+
+// peekResourceAdvHash extracts `h` from an advertisement that
+// ParseResourceAdv refused, so the refusal can be answered with an RCL
+// citing it (SPEC §10.9). Returns nil when the body does not decode or
+// carries no 32-byte `h`.
+//
+// The body is the same link-MDU-bounded plaintext ParseResourceAdv just
+// decoded; it still goes through the msgpack guard first, since a body
+// that failed to parse is exactly the one not to trust.
+func peekResourceAdvHash(body []byte) []byte {
+	if ValidateMsgpackBounds(body) != nil {
+		return nil
+	}
+	var peek struct {
+		Hash []byte `msgpack:"h"`
+	}
+	if err := msgpack.Unmarshal(body, &peek); err != nil || len(peek.Hash) != 32 {
+		return nil
+	}
+	return peek.Hash
 }

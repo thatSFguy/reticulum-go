@@ -36,7 +36,7 @@ type ResourceSender struct {
 	randomR       []byte   // r — 4-byte salt
 	bodyPrefix    []byte   // 4-byte body prefix (separate random)
 	expectedProof []byte   // SHA256(plaintext_body || h)
-	originalLen   int      // d
+	originalLen   int      // this resource's plaintext length (`d` only when single-segment)
 	transferLen   int      // t — encrypted byte length
 	parts         [][]byte // ciphertext slices per part
 	hashmap       []byte   // concatenated map_hashes
@@ -56,6 +56,10 @@ type ResourceSender struct {
 	reqCh    chan *ResourceRequest
 	prfCh    chan *ResourceProof
 	cancelCh chan struct{}
+	// rejectCh carries an inbound RESOURCE_RCL. Kept apart from cancelCh
+	// (local link teardown) because the two end differently: upstream
+	// marks an RCL'd resource REJECTED, not FAILED (SPEC §10.9).
+	rejectCh chan struct{}
 
 	// Atomic state — readable from any goroutine without locking.
 	state atomic.Int32
@@ -101,17 +105,65 @@ func NewResourceSender(t *Transport, link *Link, body []byte, transportID []byte
 //
 // requestID nil / rpcFlags 0 gives the plain form.
 func NewRPCResourceSender(t *Transport, link *Link, body []byte, transportID []byte, logger Logger, requestID []byte, rpcFlags byte) (*ResourceSender, error) {
-	return newResourceSender(t, link, body, transportID, logger, requestID, rpcFlags, 1, 1, nil)
+	return newResourceSender(t, link, body, transportID, logger, resourceSenderParams{
+		requestID: requestID,
+		flags:     rpcFlags,
+	})
+}
+
+// resourceSenderParams carries the advertisement fields that are not
+// derived from the body itself.
+type resourceSenderParams struct {
+	requestID []byte // `q`; nil unless a §11 REQUEST/RESPONSE
+	// flags are the caller-chosen `f` bits — ResourceFlagIsRequest,
+	// ResourceFlagIsResponse, ResourceFlagApp. The constructor adds
+	// ResourceFlagEncrypted always and ResourceFlagSplit when
+	// totalSegments > 1.
+	flags byte
+	// segmentIndex / totalSegments are `i` / `l`; zero means 1 / 1.
+	segmentIndex, totalSegments int
+	// originalHash is `o`: the FIRST segment's hash; nil for segment 1,
+	// whose own hash becomes it.
+	originalHash []byte
+	// totalSize is `d`: the whole transfer's size across every segment
+	// (SPEC §10.4). Zero means len(body), the single-segment case.
+	totalSize int
 }
 
 // newSegmentSender builds one segment of a §10.11 multi-segment
 // transfer. originalHash is the FIRST segment's hash, carried by every
 // segment as `o`; pass nil for segment 1, whose own hash becomes it.
-func newSegmentSender(t *Transport, link *Link, body, transportID []byte, index, total int, originalHash []byte) (*ResourceSender, error) {
-	return newResourceSender(t, link, body, transportID, t.logger, nil, 0, index, total, originalHash)
+// totalSize is the size of the WHOLE body being split, which every
+// segment advertises as `d`. flags carries caller bits such as
+// ResourceFlagApp, which upstream repeats on every segment.
+func newSegmentSender(t *Transport, link *Link, body, transportID []byte, index, total int, originalHash []byte, totalSize int, flags byte) (*ResourceSender, error) {
+	return newResourceSender(t, link, body, transportID, t.logger, resourceSenderParams{
+		flags:         flags,
+		segmentIndex:  index,
+		totalSegments: total,
+		originalHash:  originalHash,
+		totalSize:     totalSize,
+	})
 }
 
-func newResourceSender(t *Transport, link *Link, body []byte, transportID []byte, logger Logger, requestID []byte, rpcFlags byte, segmentIndex, totalSegments int, originalHash []byte) (*ResourceSender, error) {
+func newResourceSender(t *Transport, link *Link, body []byte, transportID []byte, logger Logger, p resourceSenderParams) (*ResourceSender, error) {
+	segmentIndex, totalSegments := p.segmentIndex, p.totalSegments
+	if segmentIndex == 0 && totalSegments == 0 {
+		segmentIndex, totalSegments = 1, 1
+	}
+	totalSize := p.totalSize
+	if totalSize == 0 {
+		totalSize = len(body)
+	}
+	// e is always set: every resource we send is link-encrypted
+	// (SPEC §10.12). s marks every segment of a split resource, the
+	// last one included — upstream derives it from the transfer, not
+	// from the segment (RNS/Resource.py __init__ → `self.split = True`
+	// for every segment of a > MAX_EFFICIENT_SIZE body).
+	flags := ResourceFlagEncrypted | p.flags
+	if totalSegments > 1 {
+		flags |= ResourceFlagSplit
+	}
 	if t == nil || link == nil {
 		return nil, errors.New("resource sender: nil transport or link")
 	}
@@ -201,16 +253,20 @@ func newResourceSender(t *Transport, link *Link, body []byte, transportID []byte
 	expectedProof := ResourceExpectedProof(body, hash)
 
 	advBody, err := PackResourceAdv(&ResourceAdvertisement{
-		TransferSize:  len(wireBlob),
-		DataSize:      len(body),
+		TransferSize: len(wireBlob),
+		// The WHOLE transfer's size, identical on every segment
+		// (SPEC §10.4 `d`; RNS/Resource.py ResourceAdvertisement →
+		// `self.d = resource.total_size`). The segment's own size is
+		// implied by `t`; an upstream receiver reads `d` as the total.
+		DataSize:      totalSize,
 		NumParts:      len(parts),
 		Hash:          hash,
 		RandomHash:    randomR,
-		OriginalHash:  originalHashOr(originalHash, hash),
+		OriginalHash:  originalHashOr(p.originalHash, hash),
 		SegmentIndex:  segmentIndex,
 		TotalSegments: totalSegments,
-		Flags:         int(ResourceFlagEncrypted | rpcFlags),
-		RequestID:     requestID,
+		Flags:         int(flags),
+		RequestID:     p.requestID,
 		Hashmap:       hashmap,
 	})
 	if err != nil {
@@ -236,6 +292,7 @@ func newResourceSender(t *Transport, link *Link, body []byte, transportID []byte
 		reqCh:          make(chan *ResourceRequest, 8),
 		prfCh:          make(chan *ResourceProof, 1),
 		cancelCh:       make(chan struct{}, 1),
+		rejectCh:       make(chan struct{}, 1),
 		done:           make(chan struct{}),
 	}
 	rs.state.Store(int32(ResourceStateQueued))
@@ -297,12 +354,25 @@ func (rs *ResourceSender) HandleProof(prf *ResourceProof) {
 	}
 }
 
-// HandleCancel is invoked by the Transport dispatcher when a
-// RESOURCE_RCL arrives on this link bearing this resource_hash. The
-// receiver has refused or aborted; we exit with ErrResourceCancelled.
+// HandleCancel aborts the transfer locally — the LinkManager calls it
+// when the link is torn down. The sender exits with
+// ErrResourceCancelled.
 func (rs *ResourceSender) HandleCancel() {
 	select {
 	case rs.cancelCh <- struct{}{}:
+	default:
+	}
+}
+
+// HandleReject is invoked by the Transport dispatcher when a
+// RESOURCE_RCL arrives on this link bearing this resource_hash: the
+// receiver refused or aborted the transfer. The sender exits with
+// ErrResourceRejected and state ResourceStateRejected, upstream's
+// REJECTED (SPEC §10.9; RNS/Resource.py _rejected). Nothing is sent
+// back.
+func (rs *ResourceSender) HandleReject() {
+	select {
+	case rs.rejectCh <- struct{}{}:
 	default:
 	}
 }
@@ -321,7 +391,8 @@ func (rs *ResourceSender) Err() error {
 
 // Run drives the resource transfer to completion. Returns when:
 //   - RESOURCE_PRF received and validated → nil
-//   - peer sent RESOURCE_RCL → ErrResourceCancelled
+//   - peer sent RESOURCE_RCL → ErrResourceRejected (wraps ErrResourceCancelled)
+//   - link torn down (HandleCancel) → ErrResourceCancelled
 //   - context cancelled → ctx.Err()
 //   - max ADV retries exhausted with no REQ → ErrResourceTimeout
 //
@@ -365,6 +436,16 @@ func (rs *ResourceSender) Run(ctx context.Context) error {
 		case <-rs.cancelCh:
 			rs.fail(ErrResourceCancelled)
 			return ErrResourceCancelled
+
+		case <-rs.rejectCh:
+			// The receiver answered with RESOURCE_RCL. Upstream ends the
+			// resource REJECTED, not FAILED (SPEC §10.9), which is how
+			// LXMF knows not to retry the same message.
+			rs.state.Store(int32(ResourceStateRejected))
+			rs.resErr.Store(ErrResourceRejected)
+			logAt(rs.logger, LogInfo, "resource sender: rejected by receiver link=%x resource=%s",
+				rs.link.ID[:4], ResourceHashShortHex(rs.resourceHash))
+			return ErrResourceRejected
 
 		case <-advTimer.C:
 			if gotFirstReq {

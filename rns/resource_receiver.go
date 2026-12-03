@@ -53,9 +53,13 @@ type ResourceReceiver struct {
 	resourceHash []byte
 	randomR      []byte
 	expectedSize int
-	dataSize     int
-	flags        int
-	multihopID   []byte
+	dataSize     int // `d`: the WHOLE transfer's size when totalSegments > 1 (SPEC §10.4)
+	// totalSegments is the advertisement's `l`. It decides what `d`
+	// means for this receiver: the body's exact length for a
+	// single-segment resource, the sum over every segment otherwise.
+	totalSegments int
+	flags         int
+	multihopID    []byte
 
 	linkSigning    []byte
 	linkEncryption []byte
@@ -93,6 +97,10 @@ type ResourceReceiver struct {
 	partCh   chan []byte
 	hmuCh    chan *ResourceHmu
 	cancelCh chan struct{}
+	// iclCh carries an inbound RESOURCE_ICL. Kept apart from cancelCh
+	// (local link teardown) because only the ICL is answered on the wire
+	// (SPEC §10.9).
+	iclCh chan struct{}
 
 	state atomic.Int32
 	done  chan struct{}
@@ -177,6 +185,7 @@ func (t *Transport) openResourceReceiver(link *Link, adv *ResourceAdvertisement)
 		expectedSize:       adv.TransferSize,
 		partSDU:            link.SDU(),
 		dataSize:           adv.DataSize,
+		totalSegments:      adv.TotalSegments,
 		flags:              adv.Flags,
 		hashmap:            fullHashmap,
 		hashmapKnownPrefix: knownPrefix,
@@ -185,6 +194,7 @@ func (t *Transport) openResourceReceiver(link *Link, adv *ResourceAdvertisement)
 		receivedFlags:      make([]bool, adv.NumParts),
 		partCh:             make(chan []byte, 32),
 		cancelCh:           make(chan struct{}, 1),
+		iclCh:              make(chan struct{}, 1),
 		hmuCh:              make(chan *ResourceHmu, 4),
 		done:               make(chan struct{}),
 		linkSigning:        signing,
@@ -265,11 +275,24 @@ func resourceTransferTimeout(transferSize int) time.Duration {
 	return d
 }
 
-// HandleCancel is invoked when the peer (initiator) sends RESOURCE_ICL
-// or when CloseLink terminates the link.
+// HandleCancel aborts the transfer locally — CloseLink calls it when the
+// link is torn down. Nothing goes on the wire: the link is gone.
 func (rr *ResourceReceiver) HandleCancel() {
 	select {
 	case rr.cancelCh <- struct{}{}:
+	default:
+	}
+}
+
+// HandleInitiatorCancel is invoked by the Transport dispatcher when the
+// sender cancels with RESOURCE_ICL. The receiver stops and, while the
+// link is still active, answers with RESOURCE_RCL — upstream's receiver
+// branch of Resource.cancel() (SPEC §10.9; RNS/Resource.py cancel →
+// `context=RNS.Packet.RESOURCE_RCL`). The initiator has already dropped
+// the resource and ignores the RCL; sending it keeps the wire identical.
+func (rr *ResourceReceiver) HandleInitiatorCancel() {
+	select {
+	case rr.iclCh <- struct{}{}:
 	default:
 	}
 }
@@ -346,6 +369,18 @@ func (rr *ResourceReceiver) Run(ctx context.Context) error {
 			logAt(rr.logger, LogInfo, "resource receiver: cancelled link=%x resource=%s — %d/%d parts received",
 				rr.link.ID[:4], ResourceHashShortHex(rr.resourceHash), rr.receivedCount, len(rr.parts))
 			rr.state.Store(int32(ResourceStateCancelled))
+			return ErrResourceCancelled
+
+		case <-rr.iclCh:
+			logAt(rr.logger, LogInfo, "resource receiver: initiator cancelled (ICL) link=%x resource=%s — %d/%d parts received",
+				rr.link.ID[:4], ResourceHashShortHex(rr.resourceHash), rr.receivedCount, len(rr.parts))
+			rr.state.Store(int32(ResourceStateCancelled))
+			// SPEC §10.9: a receiver answers an ICL with an RCL while the
+			// link is active. broadcastResourceCancel refuses on a link
+			// that is no longer active, which is the same condition.
+			if cancelErr := rr.transport.broadcastResourceCancel(rr.link, rr.resourceHash, false); cancelErr != nil {
+				logAt(rr.logger, LogDebug, "resource receiver: RCL answering ICL: %v", cancelErr)
+			}
 			return ErrResourceCancelled
 
 		case <-timer.C:
@@ -714,8 +749,18 @@ func (rr *ResourceReceiver) assemble() ([]byte, error) {
 	}
 
 	// Belt-and-suspenders: compare actual body length to advertised.
-	// dataSize is the original plaintext length per SPEC §10.4 `d`.
-	if len(body) != rr.dataSize {
+	// `d` is the original plaintext length per SPEC §10.4 — of the whole
+	// transfer. For a single-segment resource that is this body exactly.
+	// For one segment of a split resource it is the sum over all
+	// segments, so a segment can only be held to the per-segment bound
+	// here; segmentAssembler checks the sum against `d` once the last
+	// segment lands.
+	if rr.totalSegments > 1 {
+		if len(body) > rr.bodyLimit() {
+			return nil, fmt.Errorf("%w: segment %d bytes exceeds the per-segment bound %d (d=%d over %d segments)",
+				ErrResourceHashMismatch, len(body), rr.bodyLimit(), rr.dataSize, rr.totalSegments)
+		}
+	} else if len(body) != rr.dataSize {
 		return nil, fmt.Errorf("%w: body %d bytes, ADV.d said %d",
 			ErrResourceHashMismatch, len(body), rr.dataSize)
 	}
@@ -735,11 +780,11 @@ func (rr *ResourceReceiver) assemble() ([]byte, error) {
 // nor the `t`/`d` parse-time checks constrain post-decompression size
 // on their own. Two limits apply here:
 //
-//   - `d` (the advertised uncompressed length) is already capped at
-//     MaxAcceptedResourceSize when the ADV is parsed; and
-//   - we read at most d+1 bytes and reject anything longer, so a
-//     sender that LIES about `d` gains nothing — the running output
-//     total is what's bounded, exactly as the spec requires.
+//   - `d` (the advertised uncompressed length) is already capped when
+//     the ADV is parsed; and
+//   - we read at most bodyLimit()+1 bytes and reject anything longer,
+//     so a sender that LIES about `d` gains nothing — the running
+//     output total is what's bounded, exactly as the spec requires.
 //
 // This mirrors upstream RNS 1.1.9's fix (BZ2Decompressor with
 // max_length plus an eof check). Go's compress/bzip2 is streaming and
@@ -749,10 +794,7 @@ func (rr *ResourceReceiver) decompressIfNeeded(body []byte) ([]byte, error) {
 	if rr.flags&int(ResourceFlagCompressed) == 0 {
 		return body, nil
 	}
-	limit := rr.dataSize
-	if limit < 0 || limit > MaxDecompressedResourceLen {
-		limit = MaxDecompressedResourceLen
-	}
+	limit := rr.bodyLimit()
 	zr := bzip2.NewReader(bytes.NewReader(body))
 	out, err := io.ReadAll(io.LimitReader(zr, int64(limit)+1))
 	if err != nil {
@@ -763,6 +805,23 @@ func (rr *ResourceReceiver) decompressIfNeeded(body []byte) ([]byte, error) {
 			ErrResourceTooLarge, limit, rr.dataSize)
 	}
 	return out, nil
+}
+
+// bodyLimit is the most uncompressed plaintext THIS resource may
+// assemble to. For a single-segment resource that is `d`. For one
+// segment of a split resource `d` is the whole transfer (SPEC §10.4), so
+// bounding by it would let one segment decompress to every segment's
+// worth; the bound is one segment, MaxAcceptedSegmentDataSize, or `d` if
+// that is smaller.
+func (rr *ResourceReceiver) bodyLimit() int {
+	limit := rr.dataSize
+	if rr.totalSegments > 1 && limit > MaxAcceptedSegmentDataSize {
+		limit = MaxAcceptedSegmentDataSize
+	}
+	if limit < 0 || limit > MaxDecompressedResourceLen {
+		limit = MaxDecompressedResourceLen
+	}
+	return limit
 }
 
 // broadcastProof emits the RESOURCE_PRF as a PROOF-type packet (NOT
