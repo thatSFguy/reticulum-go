@@ -1229,16 +1229,21 @@ func (t *Transport) handleLinkIdentify(p *Packet) {
 // locally either way, and the peer falls back to the watchdog exactly
 // as it did before.
 //
-// The local consumer is told TeardownLocalClosed, not TeardownTimeout:
-// nothing timed out here, we decided. Only the idle sweep reports
-// TIMEOUT, via teardownLink.
+// The local consumer is told the §6.7.4 reason for a local close —
+// INITIATOR_CLOSED if we initiated the link, DESTINATION_CLOSED if we
+// were the responder (RNS/Link.py:782) — not TeardownTimeout: nothing
+// timed out here, we decided. Only the watchdog reports TIMEOUT.
 func (t *Transport) TeardownLink(linkID []byte) {
-	t.teardownLink(linkID, TeardownLocalClosed)
+	l := t.linkManager.Get(linkID)
+	if l == nil {
+		return
+	}
+	t.teardownLink(linkID, LocalTeardownReason(l.IsInitiator()))
 }
 
 // teardownLink is TeardownLink with the §6.7.4 reason the local
-// consumer should be told. It is unexported because the sweep is the
-// only caller that has a reason other than "we closed it".
+// consumer should be told. It is unexported because the watchdog is
+// the only caller with a reason other than "we closed it".
 func (t *Transport) teardownLink(linkID []byte, reason byte) {
 	l := t.linkManager.Get(linkID)
 	if l == nil {

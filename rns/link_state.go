@@ -536,8 +536,10 @@ func (lm *LinkManager) resourceAssembledHandler() func(linkID, body []byte) {
 // for the whole window.
 //
 // The callback receives the link_id and a teardown reason — one of the
-// three §6.7.4 values, or TeardownLocalClosed when we closed it
-// ourselves. It fires only for a link that reached Active, and exactly
+// §6.7.4 values. A deliberate local close (Transport.TeardownLink)
+// reports LocalTeardownReason(initiator) exactly as upstream does, so
+// INITIATOR_CLOSED / DESTINATION_CLOSED name which side closed, not
+// whether it was us. It fires only for a link that reached Active, and exactly
 // once per closure, but implementations should still be idempotent
 // (SPEC §12, pitfall 3): the closure can originate from an inbound
 // LINKCLOSE, the idle sweep, or a local teardown. It is invoked without

@@ -277,28 +277,62 @@ func TestClosingALinkThatNeverEstablishedReportsNothing(t *testing.T) {
 
 // SPEC §6.7.2 gives the teardown reason one job: let the application
 // "distinguish 'the peer went dark' from 'the peer cleanly closed'".
-// A deliberate local teardown is not a timeout and must not say it is.
-func TestTeardownLinkReportsALocalClose(t *testing.T) {
-	link, tp, _ := makeActiveTestLink(t)
+// A deliberate local teardown is not a timeout and must not say it is;
+// SPEC §6.7.4 / RNS/Link.py:782 say it reports which SIDE closed —
+// INITIATOR_CLOSED on an initiator, DESTINATION_CLOSED on a responder.
+func TestTeardownLinkReportsALocalCloseByRole(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		initiator bool
+		want      byte
+	}{
+		{"responder", false, TeardownDestinationClosed},
+		{"initiator", true, TeardownInitiatorClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			link, tp, _ := makeActiveTestLink(t)
+			if tc.initiator {
+				link.mu.Lock()
+				link.peerDestHash = bytes.Repeat([]byte{0x77}, IdentityHashLen)
+				link.mu.Unlock()
+			}
 
-	var mu sync.Mutex
-	var got []byte
-	tp.linkManager.SetLinkClosedHandler(func(_ []byte, reason byte) {
-		mu.Lock()
-		defer mu.Unlock()
-		got = append(got, reason)
-	})
+			var mu sync.Mutex
+			var got []byte
+			tp.linkManager.SetLinkClosedHandler(func(_ []byte, reason byte) {
+				mu.Lock()
+				defer mu.Unlock()
+				got = append(got, reason)
+			})
 
-	tp.TeardownLink(append([]byte(nil), link.ID...))
+			tp.TeardownLink(append([]byte(nil), link.ID...))
 
-	mu.Lock()
-	defer mu.Unlock()
-	if len(got) != 1 {
-		t.Fatalf("handler fired %d times, want 1", len(got))
+			mu.Lock()
+			defer mu.Unlock()
+			if len(got) != 1 {
+				t.Fatalf("handler fired %d times, want 1", len(got))
+			}
+			if got[0] != tc.want {
+				t.Errorf("local teardown reported reason 0x%02x, want 0x%02x", got[0], tc.want)
+			}
+			if got[0] != LocalTeardownReason(tc.initiator) {
+				t.Errorf("LocalTeardownReason(%v) disagrees with what TeardownLink reported", tc.initiator)
+			}
+		})
 	}
-	if got[0] != TeardownLocalClosed {
-		t.Errorf("local teardown reported reason 0x%02x, want TeardownLocalClosed (0x%02x)",
-			got[0], TeardownLocalClosed)
+}
+
+// The §6.7.4 table values, pinned to RNS/Link.py:117-120.
+func TestTeardownReasonValuesMatchUpstream(t *testing.T) {
+	for name, c := range map[string][2]byte{
+		"TIMEOUT":            {TeardownTimeout, 0x01},
+		"INITIATOR_CLOSED":   {TeardownInitiatorClosed, 0x02},
+		"DESTINATION_CLOSED": {TeardownDestinationClosed, 0x03},
+		"STAMP_FAILURE":      {TeardownStampFailure, 0x04},
+	} {
+		if c[0] != c[1] {
+			t.Errorf("%s = 0x%02x, upstream is 0x%02x", name, c[0], c[1])
+		}
 	}
 }
 
