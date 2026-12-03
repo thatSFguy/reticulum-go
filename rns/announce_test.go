@@ -180,7 +180,7 @@ func TestParseAnnounceTransportIDIsNilForHeader1(t *testing.T) {
 func TestRandomHashTimestamp(t *testing.T) {
 	id, _ := NewIdentity()
 	now := time.Date(2026, 5, 6, 12, 0, 0, 0, time.UTC)
-	pkt, err := buildAnnounce(id, FullName("lxmf", "delivery"), nil, nil, ContextNone,
+	pkt, err := buildAnnounce(id, FullName("lxmf", "delivery"), nil, nil, ContextNone, AnnounceOptions{},
 		func() time.Time { return now },
 		func(p []byte) (int, error) { return len(p), nil }, // deterministic zero entropy
 	)
@@ -399,9 +399,10 @@ func FuzzDecodeLXMFAppDataStampCost(f *testing.F) {
 	})
 }
 
-// SPEC §4.5: an announce must fit the 500-byte Reticulum MTU. Upstream
-// refuses to emit one that doesn't (Packet.py:238) and, since RNS 1.5.2,
-// drops one that arrives as a protocol violation (Transport.py:1804).
+// SPEC §4.5: since RNS 1.6 a HEADER_1 announce must leave 16 bytes of
+// headroom under the 500-byte MTU for the transport_id a relay inserts,
+// so the largest is 484 bytes. Upstream refuses to emit a larger one and
+// an RNS ≥ 1.6 receiver drops it as a protocol violation.
 func TestBuildAnnounceRejectsOverMTUAppData(t *testing.T) {
 	id, err := NewIdentity()
 	if err != nil {
@@ -409,9 +410,9 @@ func TestBuildAnnounceRejectsOverMTUAppData(t *testing.T) {
 	}
 	ratchet := make([]byte, ratchetPubLen)
 
-	// Largest app_data that still fits: 500 - 19 (HEADER_1) - 180 (body
-	// with ratchet) = 301.
-	const maxAppData = ReticulumMTU - header1MinLen - announceMinWithRatch
+	// Largest app_data that still fits: 500 - 16 (headroom) - 19
+	// (HEADER_1) - 180 (body with ratchet) - 18 (§4.7 trailer) = 267.
+	const maxAppData = ReticulumMTU - IdentityHashLen - header1MinLen - announceMinWithRatch - AnnounceExtLen
 
 	pkt, err := BuildAnnounce(id, "lxmf.delivery", make([]byte, maxAppData), ratchet)
 	if err != nil {
@@ -421,8 +422,8 @@ func TestBuildAnnounceRejectsOverMTUAppData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Pack: %v", err)
 	}
-	if len(wire) != ReticulumMTU {
-		t.Errorf("announce at the limit packed to %d bytes, want exactly %d", len(wire), ReticulumMTU)
+	if len(wire) != ReticulumMTU-IdentityHashLen {
+		t.Errorf("announce at the limit packed to %d bytes, want exactly %d", len(wire), ReticulumMTU-IdentityHashLen)
 	}
 
 	if _, err := BuildAnnounce(id, "lxmf.delivery", make([]byte, maxAppData+1), ratchet); err == nil {
@@ -445,7 +446,10 @@ func TestLXMFDisplayNameIsKeyedOnNameHashNotShape(t *testing.T) {
 		// what the unkeyed decoder makes of it — the trap §4.6 warns about
 		unkeyed string
 	}{
-		{"CBOR 3-entry map (0xa3), not UTF-8 decodable", []byte{0xa3, 0x01, 0x02}, "\xa3\x01\x02"},
+		// Not UTF-8, so upstream's decode fails and returns None; we
+		// match that, which also keeps an unstripped §4.7 trailer
+		// (0xC1...) from reading as a name.
+		{"CBOR 3-entry map (0xa3), not UTF-8 decodable", []byte{0xa3, 0x01, 0x02}, ""},
 		{"CBOR 7-char text string glues the header on", append([]byte{0x67}, "hubname"...), "ghubname"},
 		{"CBOR 16-item array lands in msgpack fixarray(0)", []byte{0x90}, ""},
 	} {

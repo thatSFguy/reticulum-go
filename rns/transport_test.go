@@ -226,7 +226,10 @@ func TestRequestPathAfterHonoursItsInterval(t *testing.T) {
 	tr := NewTransport(nil)
 	tr.AddInterface(iface)
 	target := newDummyHash(0x56)
-	const interval = 40 * time.Millisecond
+	// Each request grinds a 16-bit stamp first (SPEC §7.1), which can
+	// take tens of milliseconds on a loaded machine, so the interval has
+	// to be comfortably longer than one grind.
+	const interval = 500 * time.Millisecond
 
 	for i := 0; i < 2; i++ {
 		if err := tr.RequestPathAfter(target, interval); err != nil {

@@ -2,11 +2,13 @@ package rns
 
 import (
 	"bytes"
+	stdcontext "context"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/vmihailenco/msgpack/v5"
 )
@@ -67,6 +69,20 @@ type Announce struct {
 	// non-nil, callers should use HEADER_2 with this transport_id when
 	// sending DATA back to the announcer's destination, per SPEC §2.3.
 	TransportID []byte
+
+	// Stamp, StampValue and LinkCost are filled in by CheckStamp (SPEC
+	// §4.7). Stamp and LinkCost are set only when the stamp validated,
+	// in which case AppData no longer carries the 18-byte trailer.
+	// LinkCost is the cost the destination requires on inbound link
+	// requests (§6.1.1). StampValue is the stamp's measured value
+	// whenever a trailer was recognised.
+	Stamp      []byte
+	StampValue float64
+	LinkCost   *float64
+
+	// rawAppData is app_data exactly as signed, trailer included, kept
+	// once CheckStamp has stripped the trailer from AppData.
+	rawAppData []byte
 }
 
 // EmittedAt returns the timestamp half of random_hash decoded as a unix-time
@@ -90,8 +106,12 @@ func (a *Announce) EmittedAt() (time.Time, error) {
 // destination, build it via EncodeLXMFAppData). Pass nil for none.
 //
 // `ratchetPub`, if non-nil, MUST be 32 bytes and turns on context_flag.
-// Pass nil to omit (recommended for the first-cut implementation —
-// SPEC §7.3 ratchet rotation is deferred).
+//
+// The announce carries the SPEC §4.7 stamp trailer, announcing the
+// default link-request cost LRCost; see BuildAnnounceWithOptions. The
+// first announce for a destination waits for its stamp to be generated
+// (seconds, on every CPU) unless PrepareDestinationStamp ran earlier or a
+// DestinationStampStore already holds it.
 //
 // The packet's Context is ContextNone (regular announce). To produce a
 // path-response announce (SPEC §7.2, context = ContextPathResponse),
@@ -106,7 +126,44 @@ func BuildAnnounce(id *Identity, fullName string, appData []byte, ratchetPub []b
 // regular announce so any signature-verifying client can validate
 // either form.
 func BuildAnnounceWithContext(id *Identity, fullName string, appData []byte, ratchetPub []byte, context byte) (*Packet, error) {
-	return buildAnnounce(id, fullName, appData, ratchetPub, context, time.Now, randReader)
+	return BuildAnnounceWithOptions(id, fullName, appData, ratchetPub, context, AnnounceOptions{})
+}
+
+// AnnounceOptions are the optional parts of an announce.
+type AnnounceOptions struct {
+	// LinkCost is the cost this destination requires of inbound link
+	// requests, announced in the §4.7 trailer so initiators stamp at it
+	// (§6.1.1). Nil announces LRCost, the cost an RNS 1.6.2 responder
+	// requires when none is set. Clamped to 0..LinkCostCap. Set the same
+	// value on the LocalDestination so we enforce what we announce.
+	LinkCost *float64
+
+	// Ctx bounds how long the build waits for the destination's stamp
+	// to be generated. Nil waits as long as it takes.
+	Ctx stdcontext.Context
+}
+
+// BuildAnnounceWithOptions is BuildAnnounceWithContext with options.
+func BuildAnnounceWithOptions(id *Identity, fullName string, appData []byte, ratchetPub []byte, context byte, opts AnnounceOptions) (*Packet, error) {
+	return buildAnnounce(id, fullName, appData, ratchetPub, context, opts, time.Now, randReader)
+}
+
+// announceLinkCost resolves AnnounceOptions.LinkCost.
+func announceLinkCost(c *float64) float64 {
+	if c == nil {
+		return LRCost
+	}
+	return clampLinkCost(*c)
+}
+
+func clampLinkCost(c float64) float64 {
+	if !(c > 0) { // also catches NaN
+		return 0
+	}
+	if c > LinkCostCap {
+		return LinkCostCap
+	}
+	return c
 }
 
 // buildAnnounce is the testable form: the clock and randomness source are
@@ -117,6 +174,7 @@ func buildAnnounce(
 	appData []byte,
 	ratchetPub []byte,
 	context byte,
+	opts AnnounceOptions,
 	now func() time.Time,
 	rnd func(p []byte) (int, error),
 ) (*Packet, error) {
@@ -138,6 +196,23 @@ func buildAnnounce(
 	ts := BigEndianUint40(uint64(now().Unix()))
 	copy(rh[5:], ts[:])
 
+	// SPEC §4.7: the stamp trailer goes on the end of app_data before
+	// signing, so the signature covers it. An RNS 1.6.2 node drops an
+	// announce without it.
+	waitCtx := opts.Ctx
+	if waitCtx == nil {
+		waitCtx = stdcontext.Background()
+	}
+	stamp, err := DestinationStamp(waitCtx, id, fullName)
+	if err != nil {
+		return nil, err
+	}
+	ext, err := AnnounceExtPayload(stamp, announceLinkCost(opts.LinkCost))
+	if err != nil {
+		return nil, err
+	}
+	appData = append(append(make([]byte, 0, len(appData)+len(ext)), appData...), ext...)
+
 	signedData := buildAnnounceSignedData(destHash, id.PublicKey(), nameHash, rh, ratchetPub, appData)
 	sig := id.Sign(signedData)
 
@@ -146,26 +221,26 @@ func buildAnnounce(
 	if ratchetPub != nil {
 		bodyLen += ratchetPubLen
 	}
-	// SPEC §4.5: an announce must fit the 500-byte Reticulum MTU.
+	// SPEC §4.5: a HEADER_1 announce must leave room for the 16-byte
+	// transport_id a relay inserts when it rebroadcasts it as HEADER_2
+	// (§2.2), so the largest we may emit is 484 bytes, not 500.
 	//
-	// Upstream has always refused to emit one that doesn't — Packet.pack
-	// raises when len(raw) > self.MTU, and for any non-LINK destination
-	// that MTU is Reticulum.MTU = 500 (Packet.py:157, :238), long-standing
-	// behaviour rather than new. RNS 1.5.2 added the matching receive-side
-	// rule: Transport.preprocess_inbound drops an ANNOUNCE whose raw frame
-	// exceeds Reticulum.MTU as a protocol violation, *before*
-	// validate_announce runs (Transport.py:1804). That closes a real gap,
-	// since an interface's own HW_MTU permits up to 512 KiB, so an
-	// oversized announce used to reach full signature validation.
+	// Upstream Packet.pack raises for such an announce (RNS 1.6,
+	// Packet.py "Transport-inserted announce packet size of"), and an
+	// RNS ≥ 1.6 receiver refuses one as a protocol violation against the
+	// receiving interface (Transport.preprocess_inbound "Excessive
+	// announce payload of"). Through RNS 1.5.7 the bound was the plain
+	// 500-byte MTU.
 	//
 	// Packet.Pack can't carry this bound generally — a link destination's
 	// MTU is negotiated in §6 signalling and may exceed 500 — so enforce
-	// it here, where the destination type is known.
-	if header1MinLen+bodyLen > ReticulumMTU {
+	// it here, where the destination type is known. The §4.7 trailer is
+	// already in appData and counts against it.
+	if header1MinLen+bodyLen+IdentityHashLen > ReticulumMTU {
 		return nil, fmt.Errorf(
-			"announce frame would be %d bytes, over the %d-byte MTU (SPEC §4.5): app_data is %d bytes, at most %d fits",
-			header1MinLen+bodyLen, ReticulumMTU, len(appData),
-			ReticulumMTU-header1MinLen-(bodyLen-len(appData)))
+			"announce frame would be %d bytes, over the %d-byte HEADER_1 announce limit (SPEC §4.5): app_data is %d bytes, at most %d fits beside the %d-byte stamp trailer (§4.7)",
+			header1MinLen+bodyLen, ReticulumMTU-IdentityHashLen, len(appData)-AnnounceExtLen,
+			ReticulumMTU-IdentityHashLen-header1MinLen-(bodyLen-len(appData))-AnnounceExtLen, AnnounceExtLen)
 	}
 
 	body := make([]byte, 0, bodyLen)
@@ -256,7 +331,7 @@ func (a *Announce) Verify() error {
 		return fmt.Errorf("announce: destination_hash mismatch (got %x, derived %x)", a.DestHash, expected)
 	}
 
-	signed := buildAnnounceSignedData(a.DestHash, a.PublicKey, a.NameHash, a.RandomHash, a.RatchetPub, a.AppData)
+	signed := buildAnnounceSignedData(a.DestHash, a.PublicKey, a.NameHash, a.RandomHash, a.RatchetPub, a.signedData())
 	ed25519Pub := a.PublicKey[32:]
 	if !Validate(ed25519Pub, signed, a.Signature) {
 		return errors.New("announce: Ed25519 signature invalid")
@@ -343,7 +418,13 @@ func DecodeLXMFAppDataDisplayName(data []byte) ([]byte, error) {
 		}
 		return nil, errors.New("app_data: first element neither bin nor str")
 	}
-	// Fall back to legacy raw-UTF8 form.
+	// Fall back to legacy raw-UTF8 form. Upstream decodes it as UTF-8
+	// and returns None when that fails, which is what keeps an
+	// unstripped §4.7 trailer (it opens with 0xC1, never valid UTF-8)
+	// from reading as a name.
+	if !utf8.Valid(data) {
+		return nil, nil
+	}
 	return data, nil
 }
 
