@@ -229,14 +229,16 @@ const ContextKeepalive = 0xFA
 // RNS/Link.py:440-442 (initiator send) + 534-553 (responder activate).
 const ContextLRRTT = 0xFE
 
-// Keepalive sentinel bytes. The link initiator periodically sends a
-// ping (0xFF); the responder answers every ping with a pong (0xFE) so
-// the initiator's activity timer is refreshed on an otherwise-idle
-// link. Verbatim from upstream RNS: send_keepalive emits bytes([0xFF])
-// (RNS/Link.py:849) and the responder replies bytes([0xFE]) on an
-// inbound 0xFF (RNS/Link.py:1150-1151). KEEPALIVE packets are NOT
-// encrypted — the body is the single sentinel byte on the wire
-// (RNS/Packet.py:206-209).
+// Keepalive sentinel bytes (SPEC §6.7.1). Only the link initiator
+// originates keepalives: a ping (0xFF) once `keepalive` has passed
+// since it last heard from the peer or last sent anything
+// (RNS/Link.py:862-864, send_keepalive at :912). The responder answers
+// a ping with a pong (0xFE) only when it has itself sent nothing on the
+// link for `keepalive` (RNS/Link.py:1252-1257) — any other traffic
+// already refreshed the initiator. An initiator discards an inbound
+// 0xFF without touching its timers (RNS/Link.py:1051). KEEPALIVE
+// packets are NOT encrypted — the body is the single sentinel byte on
+// the wire (RNS/Packet.py:211-214).
 const (
 	keepalivePing byte = 0xFF
 	keepalivePong byte = 0xFE
@@ -276,9 +278,10 @@ func buildKeepalivePacket(linkID []byte, sentinel byte) (*Packet, error) {
 // responder right after the link transitions to Active on the
 // initiator's side. Body is a msgpack-packed float64 carrying the
 // measured RTT in seconds. The responder takes max(its own measurement,
-// our reported value) — so a small estimate here is fine; the value
-// matters less than the act of sending it (which triggers the
-// responder's link_established_callback).
+// our reported value) and derives its §6.7.1 keepalive and stale time
+// from the result, so the value should be the RTT we actually measured
+// — the one our own keepalive is derived from. Sending it is also what
+// fires the responder's link_established_callback.
 func BuildLinkRTT(linkID, signing, encryption []byte, rttSeconds float64) (*Packet, error) {
 	if len(linkID) != IdentityHashLen {
 		return nil, fmt.Errorf("link_id must be %d bytes", IdentityHashLen)
