@@ -1790,7 +1790,7 @@ func (t *Transport) acquireLinkTo(responderDestHash []byte, deadline time.Time) 
 	// SPEC §6.1.1: stamp at the cost the responder announced, or at
 	// LRCost when it announced none — an RNS 1.6.2 responder requires
 	// that much of every destination and ignores anything less.
-	cost := LRCost
+	cost := defaultLinkCost()
 	if known.LinkCost != nil {
 		cost = *known.LinkCost
 	}

@@ -26,6 +26,7 @@ import (
 //     LXMF_INTEROP_PYTHON=/path/to/venv/bin/python \
 //     go test -tags interop_python ./rns/ -run LinkRequestStampsInterop
 func TestLinkRequestStampsInteropWithUpstreamRNS(t *testing.T) {
+	defer SetDefaultLinkCostForTesting(LRCost)() // these pin upstream\'s LR_COST
 	python := os.Getenv("LXMF_INTEROP_PYTHON")
 	if python == "" {
 		t.Skip("set LXMF_INTEROP_PYTHON to a venv with rns==1.6.2")

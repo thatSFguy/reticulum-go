@@ -109,7 +109,7 @@ func TestTransportEnforcesAnnounceStamps(t *testing.T) {
 	if k == nil {
 		t.Fatal("stamped announce dropped")
 	}
-	if !bytes.Equal(k.AppData, []byte{0x90}) || k.LinkCost == nil || *k.LinkCost != LRCost {
+	if !bytes.Equal(k.AppData, []byte{0x90}) || k.LinkCost == nil || *k.LinkCost != defaultLinkCost() {
 		t.Fatalf("known: app_data %x link cost %v", k.AppData, k.LinkCost)
 	}
 

@@ -699,7 +699,7 @@ func LinkRequestStampValid(req *LinkRequest, responderDestHash []byte, cost floa
 // cost an RNS 1.6.2 responder requires of a destination that announced
 // none, with LinkStampTimeout.
 func (lm *LinkManager) StartLinkAsInitiator(responderDestHash []byte, sig *LinkSignalling) (*Link, *Packet, error) {
-	return lm.StartLinkAsInitiatorStamped(context.Background(), responderDestHash, sig, LRCost)
+	return lm.StartLinkAsInitiatorStamped(context.Background(), responderDestHash, sig, defaultLinkCost())
 }
 
 // StartLinkAsInitiatorStamped generates the initiator's ephemeral

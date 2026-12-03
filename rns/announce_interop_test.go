@@ -74,6 +74,7 @@ func TestAnnounceVectorsBytewiseInterop(t *testing.T) {
 			SetDestinationStampStore(mapStampStore{string(mustDestHash(t, id, v.Inputs.DestinationFullName)): stamp})
 			defer SetDestinationStampStore(nil)
 			defer SetAnnounceStampDifficultyForTesting(DestinationValue, DestinationCost)()
+			defer SetDefaultLinkCostForTesting(LRCost)() // the vectors announce LR_COST
 
 			pkt, err := buildAnnounce(id, v.Inputs.DestinationFullName, appData, ratchetPub, ContextNone, AnnounceOptions{}, now, rnd)
 			if err != nil {

@@ -151,7 +151,7 @@ func BuildAnnounceWithOptions(id *Identity, fullName string, appData []byte, rat
 // announceLinkCost resolves AnnounceOptions.LinkCost.
 func announceLinkCost(c *float64) float64 {
 	if c == nil {
-		return LRCost
+		return defaultLinkCost()
 	}
 	return clampLinkCost(*c)
 }

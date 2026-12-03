@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 )
 
 // Announce stamps (SPEC §4.7, RNS ≥ 1.6).
@@ -81,6 +83,28 @@ func SetAnnounceStampDifficultyForTesting(value, required float64) (restore func
 		ds.cache = map[string][]byte{}
 		ds.mu.Unlock()
 	}
+}
+
+// linkCostBits holds the link-request cost a destination with none set
+// asks and announces: LRCost, except under SetDefaultLinkCostForTesting.
+// Atomic because links still in flight from one test read it while the
+// next swaps it.
+var linkCostBits atomic.Uint64
+
+func init() { linkCostBits.Store(math.Float64bits(LRCost)) }
+
+func defaultLinkCost() float64 { return math.Float64frombits(linkCostBits.Load()) }
+
+// SetDefaultLinkCostForTesting replaces LRCost as the link-request cost a
+// destination without LocalDestination.LinkCost requires and announces,
+// and that an initiator grinds for a peer that announced none, then
+// returns a function that restores it. For tests only. A 12.5-bit grind
+// is 15 s of X25519 keygen under -race on a loaded runner, which is
+// LINK_STAMP_TIMEOUT, so every link test flakes without it. Call it from
+// TestMain beside SetAnnounceStampDifficultyForTesting.
+func SetDefaultLinkCostForTesting(cost float64) (restore func()) {
+	prev := linkCostBits.Swap(math.Float64bits(cost))
+	return func() { linkCostBits.Store(prev) }
 }
 
 // AnnounceStampMaterial is the §4.7 stamp material for a destination:

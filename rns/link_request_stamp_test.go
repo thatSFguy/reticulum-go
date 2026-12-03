@@ -23,6 +23,7 @@ func unstampedLinkRequest(t *testing.T, destHash []byte, cost float64) *Packet {
 }
 
 func TestResponderEnforcesLinkRequestStamps(t *testing.T) {
+	defer SetDefaultLinkCostForTesting(LRCost)() // these pin upstream\'s LR_COST
 	id, _ := NewIdentity()
 	destHash := DestinationHash(NameHash("rnsgo.lrtest"), id.Hash())
 
@@ -77,6 +78,7 @@ func TestResponderEnforcesLinkRequestStamps(t *testing.T) {
 }
 
 func TestStartLinkStampsAtCost(t *testing.T) {
+	defer SetDefaultLinkCostForTesting(LRCost)() // these pin upstream\'s LR_COST
 	dest := make([]byte, IdentityHashLen)
 	_, pkt, err := NewLinkManager().StartLinkAsInitiatorStamped(context.Background(), dest, nil, 9.75)
 	if err != nil {
