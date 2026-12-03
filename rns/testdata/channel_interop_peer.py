@@ -76,13 +76,15 @@ def start_rns(port):
     listen_ip = 127.0.0.1
     listen_port = {port}
 """)
-    # RNS 1.6.2 refuses unstamped LINKREQUESTs and unstamped announces by
-    # default (SPEC §6.1.1, §4.7; RNS/Transport.py:192-193
-    # STAMPS_ENFORCED / LR_STAMPS_ENFORCED = True). Stamping is outside
-    # what this test exercises, so accept unstamped ones; everything after
-    # the handshake runs on upstream defaults.
+    # Stamps (SPEC §4.7, §6.1.1) are outside what this test exercises, and
+    # the Go side runs with cheap test difficulties (TestMain), which RNS
+    # 1.6.2's defaults would refuse. Don't require them of the Go peer, and
+    # grind our own announce stamp to 8 bits rather than DESTINATION_VALUE's
+    # 25, which takes Python longer than the test waits. Everything after the
+    # handshake runs on upstream defaults.
     RNS.Transport.LR_STAMPS_ENFORCED = False
     RNS.Transport.STAMPS_ENFORCED = False
+    RNS.Transport.DESTINATION_VALUE = 8
     RNS.Reticulum(configdir=cfg, loglevel=int(os.environ.get("RNS_INTEROP_LOGLEVEL", RNS.LOG_ERROR)))
 
 
