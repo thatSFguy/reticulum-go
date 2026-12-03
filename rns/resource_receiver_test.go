@@ -36,6 +36,7 @@ func makeTestReceiver(t *testing.T, numParts, knownPrefix int) (*ResourceReceive
 		receivedFlags:      make([]bool, numParts),
 		partCh:             make(chan []byte, 32),
 		cancelCh:           make(chan struct{}, 1),
+		iclCh:              make(chan struct{}, 1),
 		hmuCh:              make(chan *ResourceHmu, 4),
 		done:               make(chan struct{}),
 		linkSigning:        append([]byte(nil), link.Signing...),

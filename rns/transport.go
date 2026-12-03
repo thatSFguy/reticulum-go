@@ -1538,7 +1538,28 @@ const DefaultLinkSendTimeout = 30 * time.Second
 // adds coalescing. Concurrent calls on the SAME Link are serialized
 // inside the link's pendingProofs map (each send registers under its
 // own packet_hash) and may proceed in parallel.
+//
+// A payload too large for one link DATA packet goes as a §10 Resource;
+// past MaxEfficientSize, as a §10.11 multi-segment one. A Resource the
+// responder refuses returns ErrResourceRejected.
 func (t *Transport) SendOverLink(responderDestHash []byte, plaintext []byte, timeout time.Duration) error {
+	return t.SendOverLinkWithOptions(responderDestHash, plaintext, timeout, LinkSendOptions{})
+}
+
+// LinkSendOptions tunes SendOverLinkWithOptions. The zero value is
+// SendOverLink.
+type LinkSendOptions struct {
+	// ResourceAppFlag sets the application flag `a` (ResourceFlagApp,
+	// SPEC §10.4) on the advertisement of every segment IF the payload
+	// goes as a Resource. A payload small enough for one link DATA packet
+	// has no advertisement and is unaffected — the same as upstream,
+	// where the flag is a Resource constructor argument. LXMF sets it for
+	// a PROPAGATED upload (LXMF/LXMessage.py __as_resource).
+	ResourceAppFlag bool
+}
+
+// SendOverLinkWithOptions is SendOverLink with LinkSendOptions.
+func (t *Transport) SendOverLinkWithOptions(responderDestHash []byte, plaintext []byte, timeout time.Duration, opts LinkSendOptions) error {
 	if len(responderDestHash) != IdentityHashLen {
 		return fmt.Errorf("responder dest_hash must be %d bytes, got %d", IdentityHashLen, len(responderDestHash))
 	}
@@ -1586,7 +1607,15 @@ func (t *Transport) SendOverLink(responderDestHash []byte, plaintext []byte, tim
 		}
 		ctx, cancel := context.WithDeadline(context.Background(), deadline)
 		defer cancel()
-		err := t.SendResourceOverLink(ctx, link, plaintext, transportID)
+		var flags byte
+		if opts.ResourceAppFlag {
+			flags |= ResourceFlagApp
+		}
+		// Segmented, so a body past MaxEfficientSize goes as a §10.11
+		// split resource the way upstream sends it, instead of failing
+		// the single-segment part cap. At or under MaxEfficientSize this
+		// is the plain single Resource it always was.
+		err := t.SendSegmentedResourceOverLinkWithFlags(ctx, link, plaintext, transportID, flags)
 		// On timeout, tear down the cached link. A timeout almost always
 		// means the responder no longer knows this link_id (peer
 		// restarted, link expired on their side, or kept-alive missed).

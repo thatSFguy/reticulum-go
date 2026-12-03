@@ -106,6 +106,7 @@ type segmentAssembly struct {
 	originalHash []byte
 	linkHex      string // hex(link_id), the per-link counter key
 	total        int
+	dataSize     int // `d`: the whole transfer's size, the same on every segment (SPEC §10.4); 0 = unchecked
 	parts        map[int][]byte
 	bytes        int
 	started      time.Time // first segment — bounds total duration
@@ -205,6 +206,7 @@ func (s *segmentAssembler) add(linkID []byte, adv *ResourceAdvertisement, body [
 			originalHash: append([]byte(nil), adv.OriginalHash...),
 			linkHex:      linkHex,
 			total:        adv.TotalSegments,
+			dataSize:     adv.DataSize,
 			parts:        map[int][]byte{},
 			started:      now,
 			lastSeen:     now,
@@ -220,6 +222,13 @@ func (s *segmentAssembler) add(linkID []byte, adv *ResourceAdvertisement, body [
 		s.removeLocked(key, a)
 		return nil, fmt.Errorf("total_segments changed mid-transfer: %d then %d", total, adv.TotalSegments)
 	}
+	if a.dataSize != adv.DataSize {
+		// Upstream advertises the whole transfer's `d` on every segment
+		// (SPEC §10.4), so it cannot legitimately change either.
+		d := a.dataSize
+		s.removeLocked(key, a)
+		return nil, fmt.Errorf("data_size changed mid-transfer: %d then %d", d, adv.DataSize)
+	}
 	if _, dup := a.parts[adv.SegmentIndex]; dup {
 		return nil, nil // retransmitted segment; already held
 	}
@@ -234,6 +243,14 @@ func (s *segmentAssembler) add(linkID []byte, adv *ResourceAdvertisement, body [
 
 	if len(a.parts) < a.total {
 		return nil, nil
+	}
+	if a.dataSize > 0 && a.bytes != a.dataSize {
+		// Each segment passed its own hash, but they do not add up to the
+		// total every advertisement promised — the only end-to-end length
+		// check a split resource has (SPEC §10.4 `d`, §10.11).
+		got, want := a.bytes, a.dataSize
+		s.removeLocked(key, a)
+		return nil, fmt.Errorf("segments total %d bytes, advertised d=%d", got, want)
 	}
 
 	out := make([]byte, 0, a.bytes)
@@ -331,14 +348,28 @@ func (s *segmentAssembler) retainedBytes() int {
 // once. Doing them concurrently would also give the receiver no way to
 // bound what it is holding.
 func (t *Transport) SendSegmentedResourceOverLink(ctx context.Context, link *Link, body, transportID []byte) error {
+	return t.SendSegmentedResourceOverLinkWithFlags(ctx, link, body, transportID, 0)
+}
+
+// SendSegmentedResourceOverLinkWithFlags is SendSegmentedResourceOverLink
+// with caller-chosen advertisement flag bits. The only bit a caller may
+// set is ResourceFlagApp (SPEC §10.4 `a`), which upstream repeats on
+// every segment; e and s are the sender's to set, and the §11 request /
+// response bits belong to the request machinery. Any other bit is an
+// error rather than silently dropped.
+func (t *Transport) SendSegmentedResourceOverLinkWithFlags(ctx context.Context, link *Link, body, transportID []byte, flags byte) error {
 	if link == nil {
 		return errors.New("SendSegmentedResourceOverLink: nil link")
 	}
 	if len(body) == 0 {
 		return errors.New("SendSegmentedResourceOverLink: empty body")
 	}
+	if flags&^ResourceFlagApp != 0 {
+		return fmt.Errorf("SendSegmentedResourceOverLink: flags 0x%02x: only ResourceFlagApp (0x%02x) may be set by the caller",
+			flags, ResourceFlagApp)
+	}
 	if len(body) <= MaxEfficientSize {
-		return t.SendResourceOverLink(ctx, link, body, transportID)
+		return t.sendRPCResourceOverLink(ctx, link, body, transportID, nil, flags)
 	}
 
 	total := (len(body) + MaxEfficientSize - 1) / MaxEfficientSize
@@ -360,7 +391,13 @@ func (t *Transport) SendSegmentedResourceOverLink(ctx context.Context, link *Lin
 		if end > len(body) {
 			end = len(body)
 		}
-		rs, err := newSegmentSender(t, link, body[start:end], transportID, i+1, total, originalHash)
+		// Every segment advertises the WHOLE body's size as `d`, and
+		// carries the split flag, the last segment included, exactly as
+		// upstream does (SPEC §10.4; RNS/Resource.py
+		// ResourceAdvertisement.__init__). Advertising the segment's own
+		// size as `d` made an upstream receiver expect a ~1 MiB transfer
+		// to end after its first segment.
+		rs, err := newSegmentSender(t, link, body[start:end], transportID, i+1, total, originalHash, len(body), flags)
 		if err != nil {
 			return fmt.Errorf("segment %d/%d: %w", i+1, total, err)
 		}

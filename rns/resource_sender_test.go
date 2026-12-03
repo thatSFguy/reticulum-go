@@ -34,8 +34,8 @@ func (c *captureIface) Send(b []byte) error {
 	return nil
 }
 
-func (c *captureIface) Inbox() <-chan []byte    { return c.inbox }
-func (c *captureIface) Done() <-chan struct{}   { return c.done }
+func (c *captureIface) Inbox() <-chan []byte  { return c.inbox }
+func (c *captureIface) Done() <-chan struct{} { return c.done }
 func (c *captureIface) Snapshot() [][]byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -293,7 +293,7 @@ func TestSenderProofMismatchFails(t *testing.T) {
 	}
 }
 
-// TestSenderCancelExitsCleanly confirms a peer-side RCL terminates the
+// TestSenderCancelExitsCleanly confirms a local cancel (link teardown) terminates the
 // sender with ErrResourceCancelled.
 func TestSenderCancelExitsCleanly(t *testing.T) {
 	link, tp, iface := makeActiveTestLink(t)
