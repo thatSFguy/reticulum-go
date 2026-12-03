@@ -31,6 +31,19 @@ import (
 // retrieval (upstream LXMPeer.MESSAGE_GET_PATH).
 const MessageGetPath = "/get"
 
+// DefaultRetrieveTransferLimitKB is the per-transfer limit, in KB, a
+// retrieval sends as element [2] of its /get when RetrieveOptions
+// leaves TransferLimitKB at 0. It is upstream's DELIVERY_LIMIT: the
+// client always sends `delivery_per_transfer_limit`, which defaults to
+// it (LXMF/LXMRouter.py `DELIVERY_LIMIT = 1000`, and the /get in
+// message_list_response → `[wants, haves,
+// self.delivery_per_transfer_limit]`). The node leaves out any message
+// that would push the response past it (message_get_request →
+// `next_size > client_transfer_limit`), so the response stays a size
+// upstream clients also take, rather than everything held for us in
+// one Resource; what is left out is offered again next round.
+const DefaultRetrieveTransferLimitKB = 1000
+
 // Propagation-node error responses (LXMF/LXMPeer.py:24-31). A /get
 // answer that is an integer rather than a list is one of these. The
 // values are NOT contiguous — 0xf2 is unallocated — so match them
@@ -83,8 +96,11 @@ type RetrieveOptions struct {
 	MaxMessages int
 
 	// TransferLimitKB caps the total transfer the node will assemble,
-	// passed as element [2] of the /get. 0 omits it, which lets the
-	// node send everything wanted.
+	// passed as element [2] of the /get (SPEC §5.8.3). 0 sends
+	// DefaultRetrieveTransferLimitKB, which is what every upstream client
+	// sends; a positive value overrides it. A negative value omits the
+	// element, letting the node send everything wanted in one response —
+	// upstream never does that.
 	TransferLimitKB int
 
 	// RetainOnNode suppresses the purge rounds, leaving messages on the
@@ -173,8 +189,11 @@ func (d *Delivery) RetrievePropagated(nodeDestHash []byte, opts RetrieveOptions)
 	// Round 2: fetch the wanted ones, purging the already-held ones in
 	// the same call.
 	req := []any{toAnyList(wants), toAnyList(haves)}
-	if opts.TransferLimitKB > 0 {
-		req = append(req, opts.TransferLimitKB)
+	switch limit := opts.TransferLimitKB; {
+	case limit > 0:
+		req = append(req, limit)
+	case limit == 0:
+		req = append(req, DefaultRetrieveTransferLimitKB)
 	}
 	fetched, err := d.propagationGet(link.ID, req, timeout)
 	if err != nil {

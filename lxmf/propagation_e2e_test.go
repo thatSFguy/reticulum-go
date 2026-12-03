@@ -26,9 +26,31 @@ type pnFixture struct {
 	delA             *Delivery
 	nodeDest         []byte
 	bobDest          []byte
+	tA               *rns.Transport
+	sentByA          *sniffIface // every raw packet alice put on the wire
 
 	mu       sync.Mutex
 	captured [][]byte
+}
+
+// sniffIface records every packet sent through the wrapped Interface.
+type sniffIface struct {
+	rns.Interface
+	mu   sync.Mutex
+	sent [][]byte
+}
+
+func (s *sniffIface) Send(p []byte) error {
+	s.mu.Lock()
+	s.sent = append(s.sent, append([]byte(nil), p...))
+	s.mu.Unlock()
+	return s.Interface.Send(p)
+}
+
+func (s *sniffIface) snapshot() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([][]byte(nil), s.sent...)
 }
 
 func newPNFixture(t *testing.T, pnAppData []byte) *pnFixture {
@@ -46,8 +68,9 @@ func newPNFixtureWithRecipientCost(t *testing.T, pnAppData []byte, bobStampCost 
 	node, _ := rns.NewIdentity()
 
 	aIface, bIface, stop := pairedInterfaces()
+	sniff := &sniffIface{Interface: aIface}
 	tA := rns.NewTransport(nil)
-	tA.AddInterface(aIface)
+	tA.AddInterface(sniff)
 	tB := rns.NewTransport(nil)
 	tB.AddInterface(bIface)
 
@@ -61,6 +84,8 @@ func newPNFixtureWithRecipientCost(t *testing.T, pnAppData []byte, bobStampCost 
 		bob:      bob,
 		node:     node,
 		delA:     delA,
+		tA:       tA,
+		sentByA:  sniff,
 		nodeDest: node.DestinationHashFor(PropagationFullName()),
 		bobDest:  bob.DestinationHashFor(FullName()),
 	}
