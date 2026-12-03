@@ -19,11 +19,12 @@ import (
 //   - Go-built requests stamped at the destination's cost are accepted
 //     by upstream Link.validate_request, and an unstamped control is
 //     refused.
+//
 //   - Requests upstream builds (announced lr_cost 6, and none, which it
 //     stamps at LR_COST 12.5) pass our LinkRequestStampValid.
 //
-//	LXMF_INTEROP_PYTHON=/path/to/venv/bin/python \
-//	  go test -tags interop_python ./rns/ -run LinkRequestStampsInterop
+//     LXMF_INTEROP_PYTHON=/path/to/venv/bin/python \
+//     go test -tags interop_python ./rns/ -run LinkRequestStampsInterop
 func TestLinkRequestStampsInteropWithUpstreamRNS(t *testing.T) {
 	python := os.Getenv("LXMF_INTEROP_PYTHON")
 	if python == "" {
