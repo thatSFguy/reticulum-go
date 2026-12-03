@@ -18,6 +18,7 @@ package rns
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -90,14 +91,14 @@ const HashmapMaxLen = (LinkMDU - 134) / ResourceMapHashLen
 // upstream (a Go sender ignoring window changes from the reference
 // receiver still works — the receiver just paces requests).
 const (
-	WindowDefault       = 4
-	WindowMin           = 2
-	WindowMaxSlow       = 10
-	WindowMaxFast       = 75
-	WindowMaxVerySlow   = 4
-	WindowFlexibility   = 4
-	FastRateThreshold   = 10 // consecutive rounds at fast rate
-	VerySlowRateThresh  = 2  // rounds at very-slow rate
+	WindowDefault      = 4
+	WindowMin          = 2
+	WindowMaxSlow      = 10
+	WindowMaxFast      = 75
+	WindowMaxVerySlow  = 4
+	WindowFlexibility  = 4
+	FastRateThreshold  = 10 // consecutive rounds at fast rate
+	VerySlowRateThresh = 2  // rounds at very-slow rate
 )
 
 // CollisionGuardSize is the sliding window within which map_hash
@@ -138,15 +139,24 @@ const MetadataMaxSize = (1 << 24) - 1
 // Receive-side caps. fwdsvc forwards LXMF DMs and group-chat messages
 // including image/file attachments. A single-segment Resource tops
 // out at MaxEfficientSize (1 MiB - 1) of plaintext — RNS splits
-// anything larger into multiple segments (§10.11), which fwdsvc does
-// not reassemble (multi-segment ADVs are rejected at parse). We
-// therefore accept up to one full segment. The size cap is the
-// spec-strongly-recommended guard against allocation bombs (SPEC
-// §10.4 callout) and bz2-decompression bombs.
+// anything larger into multiple segments (§10.11), each of which is its
+// own Resource no bigger than that. The size caps below therefore bound
+// ONE segment; the segment count is bounded separately
+// (MaxAcceptedResourceSegments). They are the spec-strongly-recommended
+// guard against allocation bombs (SPEC §10.4 callout) and
+// bz2-decompression bombs.
+//
+// `d` is the exception: for a split resource it is the TOTAL size of all
+// segments, the same value on every segment's advertisement (SPEC §10.4,
+// upstream RNS/Resource.py ResourceAdvertisement.__init__ →
+// `self.d = resource.total_size`). It is bounded by
+// maxAcceptedDataSize(l) instead, and each segment's own plaintext by
+// MaxAcceptedSegmentDataSize.
 const (
-	// MaxAcceptedResourceSize is the `t`/`d` reject threshold — one
-	// full single-segment resource (MaxEfficientSize of plaintext)
-	// plus headroom for the random-hash prefix and link-Token framing.
+	// MaxAcceptedResourceSize is the `t` reject threshold, and the `d`
+	// threshold for a single-segment resource — one full
+	// single-segment resource (MaxEfficientSize of plaintext) plus
+	// headroom for the random-hash prefix and link-Token framing.
 	MaxAcceptedResourceSize = MaxEfficientSize + 8*1024
 	// MaxAcceptedResourceParts caps `n`. One segment slices into at
 	// most ceil(MaxAcceptedResourceSize / ResourceSDU) parts; +4 slack.
@@ -154,7 +164,26 @@ const (
 	// hashmap delivered segment-by-segment via RESOURCE_HMU.
 	MaxAcceptedResourceParts   = MaxAcceptedResourceSize/ResourceSDU + 4
 	MaxDecompressedResourceLen = MaxAcceptedResourceSize
+	// MaxAcceptedSegmentDataSize bounds the uncompressed plaintext of ONE
+	// segment of a split (l > 1) resource. Upstream cuts segments at
+	// exactly MaxEfficientSize, metadata prefix included
+	// (RNS/Resource.py __init__ → `segment_read_size`), so no conformant
+	// segment exceeds it. It is also the decompression bound for a
+	// compressed segment, since `d` describes the whole transfer.
+	MaxAcceptedSegmentDataSize = MaxEfficientSize
 )
+
+// maxAcceptedDataSize is the `d` ceiling for an advertisement claiming
+// `totalSegments` segments: one segment's worth per segment, since
+// upstream advertises the whole transfer's size on every segment
+// (SPEC §10.4). A single-segment resource keeps the historical
+// MaxAcceptedResourceSize bound.
+func maxAcceptedDataSize(totalSegments int) int {
+	if totalSegments <= 1 {
+		return MaxAcceptedResourceSize
+	}
+	return totalSegments * MaxAcceptedSegmentDataSize
+}
 
 // MaxConcurrentInboundResourcesPerLink caps how many distinct-hash
 // resources a single link can have in-flight as inbound transfers.
@@ -178,6 +207,15 @@ const (
 	ResourceFlagIsRequest   byte = 1 << 3 // u
 	ResourceFlagIsResponse  byte = 1 << 4 // p
 	ResourceFlagHasMetadata byte = 1 << 5 // x
+	// ResourceFlagApp is the application flag `a` (RNS >= 1.6). RNS gives
+	// it no meaning; it carries it into every segment and exposes it to
+	// the receiver. LXMF 1.3 sets it on the Resource that uploads a
+	// PROPAGATED message to a propagation node, and a node running
+	// from_static_only refuses a propagation resource without it from any
+	// peer not in its static list (SPEC §10.4, §5.8.2;
+	// LXMF/LXMessage.py __as_resource → `app_flag=True`,
+	// LXMF/LXMRouter.py propagation_resource_advertised).
+	ResourceFlagApp byte = 1 << 6 // a
 )
 
 // ResourceState is the lifecycle of one Resource transfer at one end.
@@ -195,6 +233,10 @@ const (
 	ResourceStateCorrupt
 	ResourceStateFailed
 	ResourceStateCancelled
+	// ResourceStateRejected is a sender whose receiver answered with
+	// RESOURCE_RCL — upstream's REJECTED (0x09), distinct from FAILED
+	// (SPEC §10.9). Appended last so existing values do not shift.
+	ResourceStateRejected
 )
 
 func (s ResourceState) String() string {
@@ -217,6 +259,8 @@ func (s ResourceState) String() string {
 		return "failed"
 	case ResourceStateCancelled:
 		return "cancelled"
+	case ResourceStateRejected:
+		return "rejected"
 	}
 	return "unknown"
 }
@@ -224,15 +268,30 @@ func (s ResourceState) String() string {
 // Sentinel errors surfaced from the Resource send/receive paths so
 // callers can branch on outcome without string-matching.
 var (
-	ErrResourceTooLarge        = errors.New("resource: advertised size exceeds receiver cap")
-	ErrResourceTooManyParts    = errors.New("resource: advertised part count exceeds receiver cap")
-	ErrResourceADVMalformed    = errors.New("resource: malformed advertisement")
-	ErrResourceHashMismatch    = errors.New("resource: assembled-data hash does not match advertisement")
-	ErrResourceProofMismatch   = errors.New("resource: final proof does not match expected_proof")
-	ErrResourceCancelled       = errors.New("resource: cancelled by peer")
-	ErrResourceTimeout         = errors.New("resource: timed out")
-	ErrResourceCollisionGuard  = errors.New("resource: hashmap collision could not be resolved after retries")
-	ErrResourceLinkClosed      = errors.New("resource: link closed before transfer completed")
-	ErrResourceUnknownHash     = errors.New("resource: control packet references unknown resource_hash")
-	ErrResourceEmptyHmu        = errors.New("resource: HMU carried an empty hashmap segment")
+	ErrResourceTooLarge       = errors.New("resource: advertised size exceeds receiver cap")
+	ErrResourceTooManyParts   = errors.New("resource: advertised part count exceeds receiver cap")
+	ErrResourceADVMalformed   = errors.New("resource: malformed advertisement")
+	ErrResourceHashMismatch   = errors.New("resource: assembled-data hash does not match advertisement")
+	ErrResourceProofMismatch  = errors.New("resource: final proof does not match expected_proof")
+	ErrResourceCancelled      = errors.New("resource: cancelled by peer")
+	ErrResourceTimeout        = errors.New("resource: timed out")
+	ErrResourceCollisionGuard = errors.New("resource: hashmap collision could not be resolved after retries")
+	ErrResourceLinkClosed     = errors.New("resource: link closed before transfer completed")
+	ErrResourceUnknownHash    = errors.New("resource: control packet references unknown resource_hash")
+	ErrResourceEmptyHmu       = errors.New("resource: HMU carried an empty hashmap segment")
+
+	// ErrResourceRejected is returned by a sender whose receiver answered
+	// with RESOURCE_RCL: the peer refused or aborted the transfer, and
+	// resending the same resource will get the same answer. Upstream marks
+	// the resource REJECTED (0x09) rather than FAILED for exactly this
+	// case (SPEC §10.9, RNS/Resource.py _rejected), and LXMF stops
+	// retrying a DIRECT message on it (LXMF/LXMessage.py
+	// __resource_concluded → `LXMessage.REJECTED`).
+	//
+	// It wraps ErrResourceCancelled, which is what an RCL returned before
+	// this error existed, so errors.Is(err, ErrResourceCancelled) still
+	// holds for callers written against that. Test for
+	// ErrResourceRejected first when the two need telling apart: a link
+	// teardown mid-transfer is ErrResourceCancelled alone.
+	ErrResourceRejected = fmt.Errorf("%w: rejected by receiver (RESOURCE_RCL)", ErrResourceCancelled)
 )

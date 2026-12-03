@@ -40,6 +40,18 @@ var ErrPropagationTransferTooLarge = errors.New("message exceeds propagation nod
 // budget on this error re-routes the message via a propagation node.
 var ErrDeliveryProofTimeout = errors.New("no delivery proof from recipient")
 
+// ErrDeliveryRejected is returned by Send / SendWithID when a message
+// that went over a link as a Resource was refused by the recipient with
+// RESOURCE_RCL (SPEC §10.9) — e.g. it is larger than the recipient
+// accepts. Unlike ErrDeliveryProofTimeout this is NOT transient: the
+// same message will be refused again, so a retry queue should drop it
+// rather than retry or fall back. Upstream marks such a message
+// REJECTED and stops (LXMF/LXMessage.py __resource_concluded).
+//
+// The error chain also holds rns.ErrResourceRejected (and through it
+// rns.ErrResourceCancelled, for callers written before either existed).
+var ErrDeliveryRejected = errors.New("recipient rejected the message")
+
 // DefaultDeliveryProofTimeout is how long Send waits for the recipient's
 // §6.5 proof of an opportunistic DATA packet before reporting the
 // attempt failed. Long enough for a multi-hop testnet round trip; short
@@ -402,6 +414,12 @@ func (d *Delivery) sendOverLink(recipientDestHash, title, content []byte, fields
 		timeout = rns.DefaultLinkSendTimeout
 	}
 	if err := d.transport.SendOverLink(recipientDestHash, directBody, timeout); err != nil {
+		if errors.Is(err, rns.ErrResourceRejected) {
+			// The recipient refused the Resource outright. Upstream ends
+			// a DIRECT message REJECTED and never retries it
+			// (LXMF/LXMessage.py __resource_concluded; SPEC §10.9).
+			return nil, fmt.Errorf("%w: link send: %w", ErrDeliveryRejected, err)
+		}
 		return nil, fmt.Errorf("link send: %w", err)
 	}
 	return packedID, nil
@@ -494,7 +512,22 @@ func (d *Delivery) SendPropagated(nodeDestHash, recipientDestHash []byte, title,
 	if timeout <= 0 {
 		timeout = DefaultPropagationSendTimeout
 	}
-	if err := d.transport.SendOverLink(nodeDestHash, bundle, timeout); err != nil {
+	// The upload Resource carries the §10.4 application flag. LXMF 1.3
+	// sets it on every PROPAGATED resource (LXMF/LXMessage.py
+	// __as_resource → `app_flag=True`), and a node running
+	// from_static_only refuses a propagation resource without it from
+	// any peer not on its static list (LXMF/LXMRouter.py
+	// propagation_resource_advertised; SPEC §5.8.2) — i.e. from every
+	// client. A bundle small enough for one link packet carries no
+	// advertisement and is unaffected, as upstream.
+	//
+	// Not mapped to ErrDeliveryRejected: upstream treats a refused
+	// propagation upload as a transient failure and re-queues it
+	// (LXMessage.__propagation_resource_concluded), unlike a DIRECT one.
+	// rns.ErrResourceRejected is still in the chain for callers that
+	// want to tell.
+	if err := d.transport.SendOverLinkWithOptions(nodeDestHash, bundle, timeout,
+		rns.LinkSendOptions{ResourceAppFlag: true}); err != nil {
 		return nil, fmt.Errorf("propagation upload: %w", err)
 	}
 	return packedID, nil

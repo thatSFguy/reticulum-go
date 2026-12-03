@@ -75,9 +75,19 @@ func (t *Transport) handleResourceAdv(link *Link, plaintext []byte) {
 	adv, err := ParseResourceAdv(plaintext)
 	if err != nil {
 		logAt(t.logger, LogInfo, "resource ADV parse: %v", err)
-		// If the ADV was structurally malformed we can't even RCL
-		// (no resource_hash to cite). The sender's watchdog will give
-		// up on its own.
+		// Refuse out loud whenever the advertisement names its resource:
+		// an over-cap `t`/`d`/`n`/`l`, or a resource shape we will not
+		// take, is a policy refusal, and upstream refuses those with an
+		// RCL (SPEC §10.9; RNS/Resource.py Resource.reject). Silence
+		// leaves the sender re-advertising until its watchdog gives up,
+		// and its application seeing a timeout instead of a rejection.
+		// Only an ADV too malformed to carry a 32-byte `h` goes
+		// unanswered — there is nothing to cite in the RCL.
+		if h := peekResourceAdvHash(plaintext); h != nil {
+			if rcErr := t.broadcastResourceCancel(link, h, false /* RCL */); rcErr != nil {
+				logAt(t.logger, LogWarn, "resource RCL emit: %v", rcErr)
+			}
+		}
 		return
 	}
 	logAt(t.logger, LogDebug, "resource ADV inbound link=%x resource=%s parts=%d t=%d d=%d",
@@ -130,8 +140,9 @@ func (t *Transport) handleResourceHmu(link *Link, plaintext []byte) {
 }
 
 // handleResourceCancelInbound routes an inbound RESOURCE_ICL or
-// RESOURCE_RCL. ICL (initiator cancel) terminates a receiver; RCL
-// (receiver cancel) terminates a sender.
+// RESOURCE_RCL. ICL (initiator cancel) terminates a receiver, which
+// answers with an RCL; RCL (receiver reject/cancel) terminates a sender
+// with ErrResourceRejected.
 func (t *Transport) handleResourceCancelInbound(link *Link, plaintext []byte, isICL bool) {
 	resourceHash, err := ParseResourceCancel(plaintext)
 	if err != nil {
@@ -139,15 +150,17 @@ func (t *Transport) handleResourceCancelInbound(link *Link, plaintext []byte, is
 		return
 	}
 	if isICL {
-		// Initiator cancelled → tell the local receiver.
+		// Initiator cancelled → stop the local receiver, which answers
+		// with an RCL (SPEC §10.9).
 		if rr := t.linkManager.lookupResourceReceiver(link.ID, resourceHash); rr != nil {
-			rr.HandleCancel()
+			rr.HandleInitiatorCancel()
 			return
 		}
 	} else {
-		// Receiver cancelled → tell the local sender.
+		// Receiver refused or aborted → the local sender ends REJECTED,
+		// not FAILED (SPEC §10.9).
 		if rs := t.linkManager.lookupResourceSender(link.ID, resourceHash); rs != nil {
-			rs.HandleCancel()
+			rs.HandleReject()
 			return
 		}
 	}
@@ -254,7 +267,8 @@ func (t *Transport) broadcastResourceCancel(link *Link, resourceHash []byte, isI
 //   - context.DeadlineExceeded / context.Canceled — caller-side
 //   - ErrResourceTimeout — ADV retries exhausted
 //   - ErrResourceProofMismatch — PRF returned but didn't validate
-//   - ErrResourceCancelled — peer sent RCL or link was torn down
+//   - ErrResourceRejected — peer sent RCL (wraps ErrResourceCancelled)
+//   - ErrResourceCancelled — link was torn down
 func (t *Transport) SendResourceOverLink(ctx context.Context, link *Link, body []byte, transportID []byte) error {
 	if link == nil {
 		return errors.New("SendResourceOverLink: nil link")
@@ -266,11 +280,13 @@ func (t *Transport) SendResourceOverLink(ctx context.Context, link *Link, body [
 // carries a §11 REQUEST or RESPONSE, labelling the advertisement with
 // the request_id (`q`) and the is_request/is_response flag (§10.4) so
 // the far side routes the assembled body to the request machinery.
-func (t *Transport) sendRPCResourceOverLink(ctx context.Context, link *Link, body, transportID, requestID []byte, rpcFlags byte) error {
+// flags may also carry ResourceFlagApp; with requestID nil it is the
+// plain single-segment send with caller flag bits.
+func (t *Transport) sendRPCResourceOverLink(ctx context.Context, link *Link, body, transportID, requestID []byte, flags byte) error {
 	if link == nil {
 		return errors.New("sendRPCResourceOverLink: nil link")
 	}
-	rs, err := NewRPCResourceSender(t, link, body, transportID, t.logger, requestID, rpcFlags)
+	rs, err := NewRPCResourceSender(t, link, body, transportID, t.logger, requestID, flags)
 	if err != nil {
 		return err
 	}
