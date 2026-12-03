@@ -197,13 +197,10 @@ func TestSendPropagatedAppendsValidStamp(t *testing.T) {
 	}
 	body, stamp := lxmfData[:len(lxmfData)-StampSize], lxmfData[len(lxmfData)-StampSize:]
 
-	// The stamp is ground over transient_id = SHA256(unstamped body).
+	// The stamp is ground over transient_id = SHA256(unstamped body),
+	// non-expanded since LXMF 1.3.2 (SPEC §5.7.2).
 	transientID := sha256.Sum256(body)
-	wb, err := stampWorkblock(transientID[:], workblockExpandRoundsPN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !stampValid(stamp, cost, wb) {
+	if !rns.StampValid(transientID[:], stamp, cost) {
 		t.Error("appended stamp does not clear the node's declared cost")
 	}
 

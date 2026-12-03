@@ -93,7 +93,7 @@ func TestEndToEndStampedDelivery(t *testing.T) {
 	if !bytes.Equal(m.MessageID(), msgID) {
 		t.Errorf("receiver message_id %x != sender %x", m.MessageID(), msgID)
 	}
-	wb, err := stampWorkblock(m.MessageID(), workblockExpandRounds)
+	wb, err := nonExpandedWorkblock(m.MessageID())
 	if err != nil {
 		t.Fatalf("stampWorkblock: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestPropagatedCarriesRecipientDeliveryStamp(t *testing.T) {
 	if !bytes.Equal(msg.MessageID(), msgID) {
 		t.Errorf("recipient message_id %x != sender %x", msg.MessageID(), msgID)
 	}
-	wb, err := stampWorkblock(msgID, workblockExpandRounds)
+	wb, err := nonExpandedWorkblock(msgID)
 	if err != nil {
 		t.Fatal(err)
 	}

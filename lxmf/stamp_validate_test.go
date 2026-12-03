@@ -19,7 +19,7 @@ func stampedMessage(t *testing.T, cost int) (*Message, *rns.Identity) {
 	destHash := bytes.Repeat([]byte{0x21}, rns.IdentityHashLen)
 
 	body, _, err := SignAndPackOpportunisticStamped(sender, senderDest, destHash,
-		nil, []byte("stamped"), nil, StampOptions{Cost: cost})
+		nil, []byte("stamped"), nil, StampOptions{Cost: float64(cost)})
 	if err != nil {
 		t.Fatalf("pack: %v", err)
 	}
@@ -45,7 +45,7 @@ func TestValidateStampAcceptsGenuineStamp(t *testing.T) {
 		t.Errorf("stamp_value = %d, below the %d it cleared", value, testStampCost)
 	}
 	// Independently: the value must equal the digest's leading zeros.
-	wb, err := stampWorkblock(m.MessageID(), workblockExpandRounds)
+	wb, err := nonExpandedWorkblock(m.MessageID())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestValidateStampRejects(t *testing.T) {
 		// bar (expected one step) and assert THAT is rejected — the
 		// property under test is that the digest depends on the stamp
 		// bytes, not that any particular mutation fails.
-		wb, err := stampWorkblock(m.MessageID(), workblockExpandRounds)
+		wb, err := nonExpandedWorkblock(m.MessageID())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -130,7 +130,7 @@ func TestValidateStampUsesTheStrippedMessageID(t *testing.T) {
 		m, _ := stampedMessage(t, testStampCost)
 
 		stripped := m.MessageID()
-		wbGood, err := stampWorkblock(stripped, workblockExpandRounds)
+		wbGood, err := nonExpandedWorkblock(stripped)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -142,7 +142,7 @@ func TestValidateStampUsesTheStrippedMessageID(t *testing.T) {
 		if bytes.Equal(rawID, stripped) {
 			t.Skip("payload was not stamped; nothing to distinguish")
 		}
-		wbBad, err := stampWorkblock(rawID, workblockExpandRounds)
+		wbBad, err := nonExpandedWorkblock(rawID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -182,7 +182,7 @@ func TestInboundStampPolicy(t *testing.T) {
 				f.delA.MaxStampCost = c.stampCost
 			}
 
-			opts := StampOptions{Cost: c.stampCost}
+			opts := StampOptions{Cost: float64(c.stampCost)}
 			body, _, err := SignAndPackOpportunisticStamped(f.alice,
 				f.alice.DestinationHashFor(FullName()), f.delB.Hash(),
 				nil, []byte("policy"), nil, opts)

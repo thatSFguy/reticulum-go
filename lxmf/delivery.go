@@ -179,6 +179,22 @@ func (d *Delivery) decryptInbound(ciphertext []byte) ([]byte, error) {
 	return rns.TokenDecryptWithRatchets(d.identity, ciphertext, d.Ratchets.PrivateKeys())
 }
 
+// DeliveryLinkCost is LXMRouter.DELIVERY_LINK_COST: the link-request
+// stamp cost an LXMF delivery destination requires and announces (SPEC
+// §6.1.1, §4.7). Cheap on purpose — it is a speed bump for link floods,
+// not a postage stamp.
+const DeliveryLinkCost = 3.25
+
+// BuildDeliveryAnnounce builds the announce for identity's lxmf.delivery
+// destination carrying appData (see rns.EncodeLXMFAppDataCost) and the
+// DeliveryLinkCost an LXMF destination announces in its §4.7 trailer.
+// context is rns.ContextNone for a periodic announce, or
+// rns.ContextPathResponse when answering a path request.
+func BuildDeliveryAnnounce(identity *rns.Identity, appData []byte, context byte) (*rns.Packet, error) {
+	lc := DeliveryLinkCost
+	return rns.BuildAnnounceWithOptions(identity, FullName(), appData, nil, context, rns.AnnounceOptions{LinkCost: &lc})
+}
+
 // NewDelivery registers the LXMF delivery destination for `identity` on
 // `transport` and returns the wrapper. OnMessage and OnError can be set
 // before or after this call (we check at dispatch time).
@@ -201,15 +217,22 @@ func NewDelivery(transport *rns.Transport, identity *rns.Identity, buildAnnounce
 		stampFailures: &stampBudget{},
 		held:          newHeldMessages(),
 	}
+	linkCost := DeliveryLinkCost
 	if err := transport.RegisterLocal(&rns.LocalDestination{
 		DestHash:        d.destHash,
 		Identity:        d.identity, // enables SPEC §6.5 PROOF emission on inbound DATA
 		OnPacket:        d.handleInbound,
 		OnLinkPlaintext: d.handleInboundLinkPlaintext,
 		BuildAnnounce:   buildAnnounce,
+		// SPEC §6.1.1: what LXMF asks of inbound link requests, and
+		// what BuildDeliveryAnnounce announces.
+		LinkCost: &linkCost,
 	}); err != nil {
 		return nil, err
 	}
+	// The §4.7 announce stamp takes seconds to grind the first time;
+	// start now so the first announce doesn't wait for it.
+	rns.PrepareDestinationStamp(identity, FullName())
 	transport.RegisterAnnounceHandler(&heldReleaseHandler{d: d, nameHash: rns.NameHash(FullName())})
 	return d, nil
 }
@@ -274,7 +297,7 @@ func (d *Delivery) stampOptionsFor(appData []byte) StampOptions {
 	if d.DisableOutboundStamps {
 		return StampOptions{}
 	}
-	cost, err := rns.DecodeLXMFAppDataStampCost(appData)
+	cost, err := rns.DecodeLXMFAppDataStampCostExact(appData)
 	if err != nil {
 		d.errorf("stamp_cost from announce app_data: %w", err)
 		return StampOptions{}
@@ -461,8 +484,12 @@ func (d *Delivery) SendPropagated(nodeDestHash, recipientDestHash []byte, title,
 		return nil, fmt.Errorf("pack propagated: %w", err)
 	}
 
-	if info.StampCost > 0 {
-		stamp, err := GeneratePropagationStamp(transientID, info.StampCost)
+	// SPEC §5.8.5: grind at the node's stamp_cost, exact from [7][0]
+	// when announced, as upstream's get_outbound_propagation_cost does.
+	// The node accepts down to cost − flexibility, but upstream clients
+	// target the full cost and so do we.
+	if info.ExactStampCost > 0 {
+		stamp, err := GeneratePropagationStamp(transientID, info.ExactStampCost)
 		if err != nil {
 			return nil, fmt.Errorf("node %x: %w", nodeDestHash[:4], err)
 		}

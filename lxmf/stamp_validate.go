@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/thatSFguy/reticulum-go/rns"
 	"time"
 )
 
@@ -41,16 +42,20 @@ const MaxConcurrentStampValidations = 4
 var stampValidationSlots = make(chan struct{}, MaxConcurrentStampValidations)
 
 // ValidateStamp checks this message's §5.7.1 stamp against `cost` and
-// reports the achieved value.
+// reports the achieved value, the way upstream LXMessage.validate_stamp
+// does since LXMF 1.3.2: the non-expanded workblock (the message_id
+// itself, which LXMF 1.3.2 senders grind over) first, then the legacy
+// 3000-round expansion LXMF ≤ 1.3.1 senders used.
 //
 // The workblock material is the message_id over the FOUR-element payload
 // (SPEC §5.5), which MessageID already returns for a stamped message —
 // hashing the 5-element wire form would derive a workblock the sender
 // never used and reject every genuine stamp.
 //
-// value is the actual leading-zero count, which can exceed cost:
-// §5.7.2 step 3 exposes that surplus so an application can prioritise
-// senders who spent more than the minimum.
+// value is floor(stamp_value), the leading-zero count upstream calls
+// stamp_value_legacy, which can exceed cost: §5.7.2 step 3 exposes that
+// surplus so an application can prioritise senders who spent more than
+// the minimum.
 func (m *Message) ValidateStamp(cost int) (value int, err error) {
 	if cost <= 0 {
 		return 0, nil
@@ -58,12 +63,31 @@ func (m *Message) ValidateStamp(cost int) (value int, err error) {
 	if len(m.Stamp) != StampSize {
 		return 0, fmt.Errorf("%w: stamp is %d bytes, want %d", ErrStampInvalid, len(m.Stamp), StampSize)
 	}
+	if v, ok := m.validateStampNonExpanded(cost); ok {
+		return v, nil
+	}
+	return m.validateStampLegacy(cost)
+}
+
+// validateStampNonExpanded is the LXMF 1.3.2 check: one SHA-256, so it
+// costs nothing worth budgeting.
+func (m *Message) validateStampNonExpanded(cost int) (int, bool) {
+	wb := m.MessageID()
+	if rns.StampValid(wb, m.Stamp, float64(cost)) {
+		return rns.StampValueFP(wb, m.Stamp) >> 8, true
+	}
+	return 0, false
+}
+
+// validateStampLegacy is the pre-1.3.2 check over the 768 KiB expanded
+// workblock — the expensive one the per-sender budget exists to ration.
+func (m *Message) validateStampLegacy(cost int) (int, error) {
 	wb, err := stampWorkblock(m.MessageID(), workblockExpandRounds)
 	if err != nil {
 		return 0, fmt.Errorf("stamp workblock: %w", err)
 	}
-	value = stampValue(wb, m.Stamp)
-	if value < cost {
+	value := rns.StampValueFP(wb, m.Stamp) >> 8
+	if !rns.StampValid(wb, m.Stamp, float64(cost)) {
 		return value, fmt.Errorf("%w: cleared %d bits, needed %d", ErrStampInvalid, value, cost)
 	}
 	return value, nil
@@ -134,7 +158,19 @@ func (d *Delivery) checkInboundStamp(m *Message) bool {
 		}
 	}
 
-	// Per-sender allowance, checked BEFORE the workblock is built —
+	// LXMF 1.3.2 senders stamp over the non-expanded workblock, which
+	// costs one hash to check, so try it before touching the budget: a
+	// stamp that clears here never spends anyone's allowance.
+	if len(m.Stamp) == StampSize {
+		if v, ok := m.validateStampNonExpanded(cost); ok {
+			m.StampChecked = true
+			m.StampValid = true
+			m.StampValue = v
+			return true
+		}
+	}
+
+	// Per-sender allowance, checked BEFORE the legacy workblock is built —
 	// the point is to not spend it. Exhaustion is attributable (a
 	// sender can only spend their own allowance, and only by failing),
 	// so unlike the global cap above this fails CLOSED under
@@ -152,7 +188,13 @@ func (d *Delivery) checkInboundStamp(m *Message) bool {
 		return true
 	}
 
-	value, err := m.ValidateStamp(cost)
+	var value int
+	var err error
+	if len(m.Stamp) != StampSize {
+		err = fmt.Errorf("%w: stamp is %d bytes, want %d", ErrStampInvalid, len(m.Stamp), StampSize)
+	} else {
+		value, err = m.validateStampLegacy(cost)
+	}
 	m.StampChecked = true
 	m.StampValue = value
 	m.StampValid = err == nil
@@ -168,11 +210,4 @@ func (d *Delivery) checkInboundStamp(m *Message) bool {
 		d.errorf("accepting unstamped/underpaid message from %x: %w", m.SourceHash[:4], err)
 	}
 	return true
-}
-
-// stampValue returns the leading-zero bit count of
-// SHA256(workblock || stamp) — upstream's stamp_value (§5.7.2 step 3).
-func stampValue(workblock, stamp []byte) int {
-	digest := stampDigest(workblock, stamp)
-	return leadingZeroBits(digest)
 }

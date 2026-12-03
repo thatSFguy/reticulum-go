@@ -34,7 +34,7 @@ import (
 func TestStampedMessageValidatesInUpstreamLXMF(t *testing.T) {
 	python := os.Getenv("LXMF_INTEROP_PYTHON")
 	if python == "" {
-		t.Skip("set LXMF_INTEROP_PYTHON to a venv with rns==1.5.0 lxmf==1.1.1")
+		t.Skip("set LXMF_INTEROP_PYTHON to a venv with rns==1.6.2 lxmf==1.3.2")
 	}
 
 	v := loadCanonicalVector(t)
@@ -80,13 +80,14 @@ func TestStampedMessageValidatesInUpstreamLXMF(t *testing.T) {
 	}
 
 	var verdict struct {
-		SignatureValidated bool   `json:"signature_validated"`
-		UnverifiedReason   any    `json:"unverified_reason"`
-		StampPresent       bool   `json:"stamp_present"`
-		StampValid         bool   `json:"stamp_valid"`
-		StampValue         int    `json:"stamp_value"`
-		MessageIDHex       string `json:"message_id_hex"`
-		Error              string `json:"error"`
+		SignatureValidated bool    `json:"signature_validated"`
+		UnverifiedReason   any     `json:"unverified_reason"`
+		StampPresent       bool    `json:"stamp_present"`
+		StampValid         bool    `json:"stamp_valid"`
+		StampValidNE       bool    `json:"stamp_valid_ne"`
+		StampValue         float64 `json:"stamp_value"`
+		MessageIDHex       string  `json:"message_id_hex"`
+		Error              string  `json:"error"`
 	}
 	if err := json.Unmarshal(out, &verdict); err != nil {
 		t.Fatalf("decode verdict %q: %v", out, err)
@@ -104,7 +105,12 @@ func TestStampedMessageValidatesInUpstreamLXMF(t *testing.T) {
 			"the reconstruction differ from what we signed.", verdict.UnverifiedReason)
 	}
 	if !verdict.StampValid {
-		t.Errorf("upstream rejected our stamp (value %d, cost %d) — validate_stamp "+
+		t.Errorf("upstream rejected our stamp (value %v, cost %d) — validate_stamp "+
 			"keys off the same re-packed payload as the signature", verdict.StampValue, cost)
+	}
+	// LXMF 1.3.2 emits stamps over the non-expanded workblock (SPEC
+	// §5.7.2); ours must clear that form, not only the legacy fallback.
+	if !verdict.StampValidNE {
+		t.Error("our stamp does not clear the non-expanded workblock LXMF 1.3.2 grinds over")
 	}
 }

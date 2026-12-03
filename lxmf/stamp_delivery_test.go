@@ -55,23 +55,12 @@ func TestGenerateDeliveryStamp(t *testing.T) {
 	if len(stamp) != StampSize {
 		t.Fatalf("stamp length = %d, want %d", len(stamp), StampSize)
 	}
-	wb, err := stampWorkblock(msgID, workblockExpandRounds)
+	wb, err := nonExpandedWorkblock(msgID)
 	if err != nil {
 		t.Fatalf("stampWorkblock: %v", err)
 	}
 	if !stampValid(stamp, testStampCost, wb) {
-		t.Errorf("generated stamp does not clear %d bits over the 3000-round workblock", testStampCost)
-	}
-	// A stamp is only meaningful against ITS workblock: the same bytes
-	// checked against the propagation-round workblock must not be
-	// assumed valid, which is what makes the round count part of the
-	// contract.
-	pnWB, err := stampWorkblock(msgID, workblockExpandRoundsPN)
-	if err != nil {
-		t.Fatalf("stampWorkblock PN: %v", err)
-	}
-	if stampValid(stamp, 32, pnWB) {
-		t.Error("delivery stamp cleared 32 bits against the PN workblock; workblocks are not distinct")
+		t.Errorf("generated stamp does not clear %d bits over the non-expanded message_id (SPEC §5.7.2, LXMF 1.3.2)", testStampCost)
 	}
 }
 
@@ -241,7 +230,7 @@ func TestSignAndPackOpportunisticStampedRoundTrip(t *testing.T) {
 		t.Errorf("recipient message_id %x != sender-returned %x", m.MessageID(), msgID)
 	}
 	// And that id is the workblock material the stamp was ground over.
-	wb, err := stampWorkblock(msgID, workblockExpandRounds)
+	wb, err := nonExpandedWorkblock(msgID)
 	if err != nil {
 		t.Fatalf("stampWorkblock: %v", err)
 	}

@@ -248,10 +248,11 @@ func signAndPackOpportunisticAt(senderID *rns.Identity, senderDestHash, destHash
 // packed message. The zero value means "no stamp", which is what every
 // pre-stamp call site gets.
 type StampOptions struct {
-	// Cost is the required leading-zero bit count, taken from element [1]
-	// of the recipient's announce app_data (§4.3 / §5.7.4). Zero or
-	// negative means the recipient asks for no stamp.
-	Cost int
+	// Cost is the required stamp cost, taken from the recipient's
+	// announce app_data (§4.3 element [3], else [1]; §5.7.4). Fractional
+	// since LXMF 1.3 (§5.7.2). Zero or negative means the recipient asks
+	// for no stamp.
+	Cost float64
 
 	// MaxCost refuses to grind past this many bits. Zero means
 	// MaxDeliveryStampCost. See that constant for why a cap is mandatory
@@ -315,7 +316,7 @@ func applyStamp(payload, msgID []byte, opts StampOptions) ([]byte, error) {
 	if opts.Cost <= 0 {
 		return payload, nil
 	}
-	stamp, err := generateStamp(msgID, opts.Cost, workblockExpandRounds, opts.maxCost())
+	stamp, err := generateStamp(msgID, opts.Cost, opts.maxCost())
 	if err != nil {
 		return nil, err
 	}
