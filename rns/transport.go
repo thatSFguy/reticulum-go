@@ -1797,6 +1797,11 @@ func (t *Transport) acquireLinkTo(responderDestHash []byte, deadline time.Time) 
 	stampCtx, cancel := context.WithDeadline(context.Background(), deadline)
 	link, lrReq, err := t.linkManager.StartLinkAsInitiatorStamped(stampCtx, responderDestHash, nil /* signalling */, cost)
 	cancel()
+	if err != nil && !time.Now().Before(deadline) {
+		// The caller's deadline ran out while we were still grinding:
+		// to them that is a handshake timeout like any other.
+		return nil, fmt.Errorf("%w: %w", ErrLinkHandshakeTimeout, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("start link: %w", err)
 	}
