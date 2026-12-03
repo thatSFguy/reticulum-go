@@ -2,7 +2,9 @@ package rns
 
 import (
 	"bytes"
+	"context"
 	"testing"
+	"time"
 )
 
 // unstampedAnnounce builds a validly signed announce with no SPEC §4.7
@@ -158,5 +160,54 @@ func TestDestinationStampStoreRoundTrip(t *testing.T) {
 	s2, err := DestinationStamp(t.Context(), id, "lxmf.delivery")
 	if err != nil || !bytes.Equal(s1, s2) {
 		t.Fatalf("stored stamp not reused: %x vs %x (%v)", s1, s2, err)
+	}
+}
+
+// WaitDestinationStamps returns only once the background grind has
+// written to the store: the guarantee a test needs before its TempDir
+// is removed.
+func TestWaitDestinationStampsCoversTheStoreWrite(t *testing.T) {
+	store := mapStampStore{}
+	SetDestinationStampStore(store)
+	defer SetDestinationStampStore(nil)
+
+	id, _ := NewIdentity()
+	PrepareDestinationStamp(id, "test.wait")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := WaitDestinationStamps(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store[string(mustDestHash(t, id, "test.wait"))]; !ok {
+		t.Fatal("WaitDestinationStamps returned before the stamp was stored")
+	}
+}
+
+// AbortDestinationStamps stops a grind that would otherwise run for a
+// very long time, writes nothing afterwards, and leaves later grinds
+// working.
+func TestAbortDestinationStamps(t *testing.T) {
+	store := mapStampStore{}
+	SetDestinationStampStore(store)
+	defer SetDestinationStampStore(nil)
+	restore := SetAnnounceStampDifficultyForTesting(60, 60) // effectively endless
+	id, _ := NewIdentity()
+	PrepareDestinationStamp(id, "test.abort")
+
+	done := make(chan struct{})
+	go func() { AbortDestinationStamps(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("AbortDestinationStamps did not stop the grind")
+	}
+	if len(store) != 0 {
+		t.Fatal("an aborted grind wrote to the store")
+	}
+	restore()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := DestinationStamp(ctx, id, "test.abort"); err != nil {
+		t.Fatalf("grind after abort: %v", err)
 	}
 }

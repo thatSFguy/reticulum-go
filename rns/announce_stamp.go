@@ -268,12 +268,62 @@ var destinationStamps = struct {
 	store    DestinationStampStore
 	cache    map[string][]byte
 	inflight map[string]*stampJob
+
+	// ctx bounds every background grind; AbortDestinationStamps cancels
+	// it and installs a fresh one. grinds counts the goroutines still
+	// running, including their write to the store.
+	ctx    context.Context
+	cancel context.CancelFunc
+	grinds sync.WaitGroup
 }{cache: map[string][]byte{}, inflight: map[string]*stampJob{}}
+
+func init() {
+	destinationStamps.ctx, destinationStamps.cancel = context.WithCancel(context.Background())
+}
 
 type stampJob struct {
 	done  chan struct{}
 	stamp []byte
 	err   error
+}
+
+// WaitDestinationStamps blocks until every destination-stamp grind
+// running in the background — started by PrepareDestinationStamp, by
+// DestinationStamp, or by building an announce — has finished, including
+// its write to the DestinationStampStore, or until ctx is done.
+//
+// The grind outlives its caller on purpose (a stamp takes seconds and is
+// worth keeping), and the store is process-wide. So a test that points
+// the store at t.TempDir() must wait here, or call
+// AbortDestinationStamps, before the directory is removed. Otherwise the
+// late write races the cleanup and fails with "directory not empty".
+func WaitDestinationStamps(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		destinationStamps.grinds.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// AbortDestinationStamps cancels every background destination-stamp
+// grind and returns once they have all stopped. Nothing is written to the
+// store after it returns. Callers still waiting in DestinationStamp get
+// ErrNoDestinationStamp. Stamps already found stay cached, and later
+// requests grind afresh. Meant for test cleanup and for shutting down; see
+// WaitDestinationStamps.
+func AbortDestinationStamps() {
+	ds := &destinationStamps
+	ds.mu.Lock()
+	ds.cancel()
+	ds.ctx, ds.cancel = context.WithCancel(context.Background())
+	ds.mu.Unlock()
+	ds.grinds.Wait()
 }
 
 // SetDestinationStampStore installs the store announce stamps are loaded
@@ -321,8 +371,11 @@ func DestinationStamp(ctx context.Context, id *Identity, fullName string) ([]byt
 		job = &stampJob{done: make(chan struct{})}
 		ds.inflight[key] = job
 		value := announceStampValue
+		grindCtx := ds.ctx
+		ds.grinds.Add(1)
 		go func() {
-			s, err := GenerateStamp(context.Background(), material, AnnounceStampLen, value)
+			defer ds.grinds.Done()
+			s, err := GenerateStamp(grindCtx, material, AnnounceStampLen, value)
 			ds.mu.Lock()
 			delete(ds.inflight, key)
 			if err == nil {
