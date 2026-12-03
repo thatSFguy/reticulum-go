@@ -1,8 +1,8 @@
 package rns
 
 import (
-	"encoding/hex"
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 	"time"

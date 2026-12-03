@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -70,6 +71,10 @@ type Announce struct {
 	// non-nil, callers should use HEADER_2 with this transport_id when
 	// sending DATA back to the announcer's destination, per SPEC §2.3.
 	TransportID []byte
+
+	// Context is the outer packet's context byte: ContextPathResponse
+	// for an announce sent in answer to a path request (SPEC §7.2).
+	Context byte
 
 	// Stamp, StampValue and LinkCost are filled in by CheckStamp (SPEC
 	// §4.7). Stamp and LinkCost are set only when the stamp validated,
@@ -149,6 +154,45 @@ func BuildAnnounceWithOptions(id *Identity, fullName string, appData []byte, rat
 	return buildAnnounce(id, fullName, appData, ratchetPub, context, opts, time.Now, randReader)
 }
 
+// lastAnnounceTimebase remembers, per destination, the timebase of the
+// last announce we built, so the next is strictly newer (SPEC §4.1).
+var lastAnnounceTimebase = struct {
+	sync.Mutex
+	m map[[IdentityHashLen]byte]int64
+}{m: map[[IdentityHashLen]byte]int64{}}
+
+// nextAnnounceTimebase returns the timebase for a new announce from
+// destHash: now, or one second past the previous announce's if that is
+// not already older.
+//
+// SPEC §4.1 / §4.5 step 6.3: since RNS 1.6.2 a receiver replaces a path
+// only on a STRICTLY newer timebase, and an announce whose timebase
+// equals the cached one is dropped by the prefilter. Upstream itself
+// sends at most one announce per destination per second, deferring a
+// second one by 2.5 s and dropping a third. A Go caller that rebuilt an
+// announce within the same second — say, after changing its display
+// name — would otherwise emit one every relay throws away. Bumping the
+// timebase keeps it ordered without making the build block.
+func nextAnnounceTimebase(destHash []byte, now int64) int64 {
+	var k [IdentityHashLen]byte
+	copy(k[:], destHash)
+	lt := &lastAnnounceTimebase
+	lt.Lock()
+	defer lt.Unlock()
+	if prev, ok := lt.m[k]; ok && now <= prev {
+		now = prev + 1
+	}
+	if len(lt.m) >= 4096 {
+		for key, v := range lt.m {
+			if v < now-60 {
+				delete(lt.m, key)
+			}
+		}
+	}
+	lt.m[k] = now
+	return now
+}
+
 // announceLinkCost resolves AnnounceOptions.LinkCost.
 func announceLinkCost(c *float64) float64 {
 	if c == nil {
@@ -194,7 +238,7 @@ func buildAnnounce(
 	if _, err := rnd(rh[:5]); err != nil {
 		return nil, fmt.Errorf("random_hash entropy: %w", err)
 	}
-	ts := BigEndianUint40(uint64(now().Unix()))
+	ts := BigEndianUint40(uint64(nextAnnounceTimebase(DestinationHash(NameHash(fullName), id.Hash()), now().Unix())))
 	copy(rh[5:], ts[:])
 
 	// SPEC §4.7: the stamp trailer goes on the end of app_data before
@@ -284,6 +328,7 @@ func ParseAnnounce(p *Packet) (*Announce, error) {
 		ContextFlag: p.ContextFlag,
 		Hops:        p.Hops,
 		TransportID: p.TransportID,
+		Context:     p.Context,
 	}
 
 	if p.ContextFlag {

@@ -361,6 +361,7 @@ func (d *Delivery) SendWithID(recipientDestHash []byte, title, content []byte, f
 		return nil, fmt.Errorf("encrypt: %w", err)
 	}
 
+	d.transport.UsePath(recipientDestHash) // SPEC §12.4.2: refresh an expired path
 	pkt := buildOutboundPacket(recipientDestHash, ciphertext, known.TransportID)
 
 	// Delivery confirmation (SPEC §6.5): register for the recipient's

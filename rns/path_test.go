@@ -371,9 +371,11 @@ func pathRequestPacket(data []byte) *Packet {
 // TestHandlePathRequestRelayedUnstampedNotDeduped is the regression test for
 // deduping on the trailing 16 bytes. A relay forwarding an unstamped request
 // appends the fixed 0xC1 0xFF placeholder, so two different requests share
-// their last 16 bytes; only their tags differ. Both must be answered.
+// their last 16 bytes; only their tags differ. Both must be answered
+// when stamps are not enforced.
 func TestHandlePathRequestRelayedUnstampedNotDeduped(t *testing.T) {
 	transport := NewTransport(nil)
+	transport.SetPathRequestStampEnforcement(false)
 	captured := newFakeInterface()
 	transport.AddInterface(captured)
 	destHash := registerTestLXMF(t, transport)
@@ -395,22 +397,34 @@ func TestHandlePathRequestRelayedUnstampedNotDeduped(t *testing.T) {
 	}
 }
 
-// TestHandlePathRequestAcceptsOlderForms pins that the 32- and 48-byte
-// forms older nodes send are still answered, as upstream 1.6 does.
-func TestHandlePathRequestAcceptsOlderForms(t *testing.T) {
-	transport := NewTransport(nil)
-	captured := newFakeInterface()
-	transport.AddInterface(captured)
-	destHash := registerTestLXMF(t, transport)
+// TestHandlePathRequestOlderForms pins SPEC §7.2.1: RNS 1.6.2 ignores
+// the 32- and 48-byte unstamped forms and a relay's 0xFF placeholder by
+// default; with enforcement off they are answered, as RNS 1.6.0–1.6.1 did.
+func TestHandlePathRequestOlderForms(t *testing.T) {
+	for _, enforce := range []bool{true, false} {
+		transport := NewTransport(nil)
+		transport.SetPathRequestStampEnforcement(enforce)
+		captured := newFakeInterface()
+		transport.AddInterface(captured)
+		destHash := registerTestLXMF(t, transport)
 
-	legacy := append(append([]byte{}, destHash...), newDummyHash(0x01)...)
-	unstamped := append(append(append([]byte{}, destHash...), newDummyHash(0x02)...), newDummyHash(0x03)...)
-	transport.handlePathRequest(pathRequestPacket(legacy))
-	transport.handlePathRequest(pathRequestPacket(unstamped))
-	transport.handlePathRequest(pathRequestPacket(append(legacy, 0x00))) // 33 bytes: invalid
+		legacy := append(append([]byte{}, destHash...), newDummyHash(0x01)...)
+		unstamped := append(append(append([]byte{}, destHash...), newDummyHash(0x02)...), newDummyHash(0x03)...)
+		placeholder := append(append(append(append([]byte{}, destHash...), newDummyHash(0x04)...), newDummyHash(0x05)...),
+			pathRequestExtMarker, pathRequestStampPlaceholder)
+		placeholder = append(placeholder, make([]byte, PathRequestStampLen)...)
+		transport.handlePathRequest(pathRequestPacket(legacy))
+		transport.handlePathRequest(pathRequestPacket(unstamped))
+		transport.handlePathRequest(pathRequestPacket(placeholder))
+		transport.handlePathRequest(pathRequestPacket(append(legacy, 0x00))) // 33 bytes: invalid
 
-	if got := captured.sentCopy(); len(got) != 2 {
-		t.Errorf("expected 2 path responses (32B + 48B, not 33B), got %d", len(got))
+		want := 3
+		if enforce {
+			want = 0
+		}
+		if got := captured.sentCopy(); len(got) != want {
+			t.Errorf("enforce=%v: %d path responses, want %d", enforce, len(got), want)
+		}
 	}
 }
 

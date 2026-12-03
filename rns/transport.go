@@ -70,6 +70,10 @@ type Transport struct {
 	// by default, as RNS 1.6.2's LR_STAMPS_ENFORCED).
 	lrStampsLax bool
 
+	// prStampsLax turns OFF §7.2.1 path-request stamp enforcement (on
+	// by default, as RNS 1.6.2's STAMPS_ENFORCED).
+	prStampsLax bool
+
 	// channels holds the §6.8 Channel per link, keyed by hex(link_id).
 	channelMu sync.Mutex
 	channels  map[string]*Channel
@@ -158,7 +162,7 @@ const AnnounceLogMemory = 4 * KnownIdentityCapacity
 // PathResponseTagDedupWindow bounds how long we remember an inbound
 // path? request's 16-byte random tag so we don't emit a path-response
 // twice if the same request reaches us through multiple relay hops or
-// re-broadcasts. Matches SPEC §7.2.5 PR_TAG_WINDOW.
+// re-broadcasts. Plays the role of SPEC §7.2.2 discovery_pr_tags, sized for a leaf (§7.2.6 step 4).
 const PathResponseTagDedupWindow = 30 * time.Second
 
 // MaxPathResponseTags bounds the path-response dedup map. The expiry
@@ -245,6 +249,67 @@ type KnownIdentity struct {
 	// StampValue is the measured value of the last announce's §4.7
 	// stamp, 0 when it carried none.
 	StampValue float64 `json:"stamp_value,omitempty"`
+
+	// PathLearnedAt is when Hops/TransportID were last set from an
+	// announce, and PathUsedAt when we last sent along that path. They
+	// drive the RNS 1.6 path-expiry rules (SPEC §12.4.2); see UsePath.
+	PathLearnedAt time.Time `json:"path_learned_at,omitempty"`
+	PathUsedAt    time.Time `json:"path_used_at,omitempty"`
+}
+
+const (
+	// PathTimeout is Transport.PATH_TIMEOUT: how long a path lasts
+	// once learned, used or not (SPEC §12.4.1).
+	PathTimeout = 7 * 24 * time.Hour
+	// UnusedPathLingerLeaf is Transport.UNUSED_PATH_LINGER_LEAF: a leaf
+	// drops a multi-hop path that has never been used once it is this
+	// old (SPEC §12.4.2, RNS 1.6).
+	UnusedPathLingerLeaf = 12 * time.Minute
+)
+
+// pathExpired reports whether a multi-hop path has expired under the
+// RNS 1.6 rules a leaf applies (SPEC §12.4.2): older than PathTimeout,
+// or never used and older than UnusedPathLingerLeaf. A direct neighbour
+// (hops 0) has no path to lose, and an entry without PathLearnedAt (a
+// cache restored from before this field existed) is not judged.
+func pathExpired(k *KnownIdentity, now time.Time) bool {
+	if k.Hops == 0 || k.PathLearnedAt.IsZero() {
+		return false
+	}
+	age := now.Sub(k.PathLearnedAt)
+	return age > PathTimeout || (k.PathUsedAt.IsZero() && age > UnusedPathLingerLeaf)
+}
+
+// UsePath records that we are about to send to destHash along its
+// cached path, and reports whether that path is still fresh.
+//
+// SPEC §12.4.2: since RNS 1.6 a node drops a path nobody has used once
+// it is 12 minutes old on a leaf and 1.75 hours on a transport node. A
+// relay we learned a peer through will therefore have forgotten an
+// unused path long before we would have, and HEADER_2 traffic we send
+// it goes nowhere. An upstream leaf expires its own copy first and
+// sends a §7.1 path request, which is the recovery the spec intends. So
+// on an expired path we do the same: request a fresh path (which also
+// rebuilds the relays' state) and report false. The caller still has the
+// peer's keys and may send on the old route meanwhile.
+func (t *Transport) UsePath(destHash []byte) bool {
+	now := time.Now()
+	t.mu.Lock()
+	k := t.known[hex.EncodeToString(destHash)]
+	if k == nil {
+		t.mu.Unlock()
+		return false
+	}
+	if pathExpired(k, now) {
+		t.mu.Unlock()
+		if err := t.RequestPath(destHash); err != nil {
+			logAt(t.logger, LogDebug, "path? for expired path %x: %v", destHash[:4], err)
+		}
+		return false
+	}
+	k.PathUsedAt = now
+	t.mu.Unlock()
+	return true
 }
 
 // X25519Public returns the first 32 bytes of PublicKey — the X25519 half.
@@ -478,6 +543,9 @@ func (t *Transport) Restore(k *KnownIdentity) {
 		Hops:       k.Hops,
 		EmittedAt:  k.EmittedAt,
 		StampValue: k.StampValue,
+
+		PathLearnedAt: k.PathLearnedAt,
+		PathUsedAt:    k.PathUsedAt,
 	}
 	if k.LinkCost != nil {
 		lc := *k.LinkCost
@@ -743,6 +811,19 @@ func (t *Transport) handlePacketProof(p *Packet) {
 	}
 }
 
+// SetPathRequestStampEnforcement controls the SPEC §7.2.1 rule. With
+// enforce true — the default, matching RNS 1.6.2, which applies it on
+// leaves too — a path request for one of our destinations is answered
+// only if it carries the requester's own stamp at PathRequestCost. The
+// 32- and 48-byte unstamped forms, and a relay's 0xFF placeholder for
+// one, go unanswered. With false, every well-formed request is
+// answered, as RNS 1.6.1 did.
+func (t *Transport) SetPathRequestStampEnforcement(enforce bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.prStampsLax = !enforce
+}
+
 // SetLinkRequestStampEnforcement controls the SPEC §6.1.1 responder
 // rule. With enforce true — the default, matching RNS 1.6.2's
 // LR_STAMPS_ENFORCED — a LINKREQUEST to one of our destinations whose
@@ -805,6 +886,18 @@ func (t *Transport) handleAnnounce(p *Packet) {
 	// last saw, skip. SPEC §4.5 step 6.3 has a more elaborate cache; this
 	// suffices for a leaf forwarder.
 	if prev != nil && bytesEqual(prev.LastRandom, a.RandomHash) {
+		// The same emission again. If our path to it has expired, a
+		// path response carrying it is how a relay hands it back after
+		// a §7.1 request, so re-learn the route from it (SPEC §12.4.2).
+		if a.Context == ContextPathResponse && pathExpired(prev, now) {
+			prev.Hops = a.Hops
+			prev.TransportID = append([]byte(nil), a.TransportID...)
+			if a.TransportID == nil {
+				prev.TransportID = nil
+			}
+			prev.PathLearnedAt = now
+			prev.PathUsedAt = time.Time{}
+		}
 		t.mu.Unlock()
 		return
 	}
@@ -817,6 +910,23 @@ func (t *Transport) handleAnnounce(p *Packet) {
 		t.mu.Unlock()
 		logAt(t.logger, LogWarn, "announce REJECTED: dest=%x already bound to a different public key (first-announcer-wins, SPEC §4.5)", a.DestHash[:4])
 		return
+	}
+	// SPEC §4.5 step 6.3 / announce_prefilter: an announce whose signed
+	// emission time is not STRICTLY newer than the one we hold is
+	// dropped outright — not just denied the route. Letting it refresh
+	// app_data and the ratchet meant a replayed older announce could roll
+	// the peer's ratchet back or restore a stale stamp_cost, so that our
+	// sends went out under-stamped and were dropped. An equal time with a
+	// different random blob is a second emission in the same second,
+	// which upstream refuses too (§4.1). Announces without a plausible
+	// timestamp keep the old behaviour.
+	if prev != nil && !prev.EmittedAt.IsZero() {
+		if emitted, ok := plausibleEmittedAt(a); ok && !emitted.After(prev.EmittedAt) {
+			t.mu.Unlock()
+			t.rlog.Limited(LogDebug, "announce-stale", "announce dropped: dest=%x emitted %s, not newer than the %s we hold (SPEC §4.5)",
+				a.DestHash[:4], emitted.UTC().Format(time.RFC3339), prev.EmittedAt.UTC().Format(time.RFC3339))
+			return
+		}
 	}
 	// Snapshot prior-state fields BEFORE we update prev so the post-unlock
 	// log decision can tell "new identity" / "returning after a long gap"
@@ -916,6 +1026,7 @@ func (t *Transport) handleAnnounce(p *Packet) {
 		}
 	}
 	if acceptRouting {
+		prev.PathLearnedAt = now
 		prev.Hops = a.Hops
 		if a.TransportID != nil {
 			prev.TransportID = append([]byte(nil), a.TransportID...)
@@ -1048,7 +1159,7 @@ func isPathRequestDestHash(b []byte) bool {
 // targets one of our local destinations, we emit a path-response —
 // a regular announce with context=ContextPathResponse — so the
 // requester gets our public key + path table entry without waiting for
-// our next periodic announce. Tag dedup (SPEC §7.2.5 PR_TAG_WINDOW)
+// our next periodic announce. Tag dedup (SPEC §7.2.2)
 // prevents responding twice if the same request reaches us via
 // multiple relays.
 func (t *Transport) handlePathRequest(p *Packet) {
@@ -1057,9 +1168,8 @@ func (t *Transport) handlePathRequest(p *Packet) {
 	// the 64-byte form those are the stamp extension, which on every
 	// relayed unstamped request is the same 0xC1 0xFF placeholder, so
 	// deduping on them suppressed every such request after the first.
-	// Stamps are not checked: upstream does not enforce them by default,
-	// and a leaf answering for its own destinations MAY skip validation
-	// (SPEC §7.2 rule 3).
+	// Stamps are checked below, after the dedup, and enforced by default
+	// as upstream leaves do since RNS 1.6.2 (SPEC §7.2.1, §7.2.6 step 3).
 	req, err := ParsePathRequest(p.Data)
 	if err != nil {
 		return
@@ -1111,10 +1221,12 @@ func (t *Transport) handlePathRequest(p *Packet) {
 		delete(t.pathResponseTagsSeen, oldestKey)
 	}
 	t.pathResponseTagsSeen[tagKey] = now
+	prLax := t.prStampsLax
 	t.mu.Unlock()
-	if !isOurs {
-		// Not for us. A transit-mode node would forward; we're a leaf,
-		// so drop silently.
+	// SPEC §7.2.1: the stamp check follows the dedup, as upstream's
+	// preprocess_inbound has it.
+	if !prLax && !req.StampValidCost(PathRequestCost) {
+		t.rlog.Limited(LogDebug, "path-request-stamp", "path? for %x dropped: no valid stamp (SPEC §7.2.1, enforced since RNS 1.6.2)", target[:4])
 		return
 	}
 	if local.BuildAnnounce == nil {
@@ -1805,6 +1917,7 @@ func (t *Transport) acquireLinkTo(responderDestHash []byte, deadline time.Time) 
 	if err != nil {
 		return nil, fmt.Errorf("start link: %w", err)
 	}
+	t.UsePath(responderDestHash)
 	applyMultihopRouting(lrReq, known.TransportID)
 	if err := t.Broadcast(lrReq); err != nil {
 		t.linkManager.CloseLink(link.ID)
