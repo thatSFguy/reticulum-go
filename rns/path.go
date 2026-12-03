@@ -69,6 +69,10 @@ const (
 // receiver for about 15% more work than 15.8 and no table.
 const PathRequestStampCost = 16
 
+// PathRequestCost is PR_COST: the stamp value a receiver requires of a
+// path request by default (SPEC §7.1, §7.2.1).
+const PathRequestCost = 15.8
+
 // PathRequestStampTimeout caps how long BuildPathRequest grinds for a
 // stamp, mirroring upstream PR_STAMP_TIMEOUT. At 16 bits the expected
 // work is 65536 hashes, so hitting it means something else is wrong.
@@ -207,6 +211,17 @@ func (pr *PathRequest) StampValid(cost int) bool {
 		return false
 	}
 	return pathRequestStampValid(pr.Target, pr.Tag, pr.Ext[2:], cost)
+}
+
+// StampValidCost is StampValid at a fractional cost, checked with
+// upstream's fixed-point targets (SPEC §5.7.2).
+func (pr *PathRequest) StampValidCost(cost float64) bool {
+	if len(pr.Ext) != 2+PathRequestStampLen || pr.Ext[0] != pathRequestExtMarker || pr.Ext[1] != pathRequestStampOwn {
+		return false
+	}
+	wb := make([]byte, 0, len(pr.Target)+len(pr.Tag))
+	wb = append(append(wb, pr.Target...), pr.Tag...)
+	return StampValid(wb, pr.Ext[2:], cost)
 }
 
 // PathRequestTarget extracts the target destination_hash from a path-request
