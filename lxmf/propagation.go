@@ -51,6 +51,11 @@ const maxAnnouncedLimitKB = 1 << 20
 // message text.
 var ErrPropagationAppData = errors.New("invalid lxmf.propagation announce app_data")
 
+// PropagationLinkCost is LXMRouter.PROPAGATION_LINK_COST: the link-request
+// stamp cost an LXMF propagation node requires and announces (SPEC
+// §6.1.1, §4.7). Equal to DeliveryLinkCost.
+const PropagationLinkCost = 3.25
+
 // ParsePropagationNodeAppData decodes the §5.8.5 announce payload,
 // mirroring upstream pn_announce_data_is_valid: at least 7 elements with
 // type-correct positions — LXMF 1.3 nodes announce 8, and a reader that

@@ -125,7 +125,7 @@ func TestUnknownSenderIsDeliveredWhenItsAnnounceArrives(t *testing.T) {
 
 	announce := func(tr *rns.Transport, id *rns.Identity) {
 		appData, _ := rns.EncodeLXMFAppData([]byte(""), nil)
-		pkt, err := rns.BuildAnnounce(id, FullName(), appData, nil)
+		pkt, err := testAnnounce(id, FullName(), appData, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

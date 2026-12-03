@@ -162,6 +162,7 @@ func newRetrieveFixture(t *testing.T, count int) *retrieveFixture {
 	if err := tB.RegisterLocal(&rns.LocalDestination{
 		DestHash: f.nodeDest,
 		Identity: nodeID,
+		LinkCost: &pnLinkCost, // a node asks PROPAGATION_LINK_COST (SPEC §6.1.1)
 		OnPacket: func(*rns.Packet) {},
 	}); err != nil {
 		t.Fatal(err)
@@ -176,7 +177,7 @@ func newRetrieveFixture(t *testing.T, count int) *retrieveFixture {
 	// node's transport to verify nothing (it just answers).
 	announce := func(tr *rns.Transport, id *rns.Identity, name string) {
 		appData, _ := rns.EncodeLXMFAppData([]byte("peer"), nil)
-		pkt, err := rns.BuildAnnounce(id, name, appData, nil)
+		pkt, err := testAnnounce(id, name, appData, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

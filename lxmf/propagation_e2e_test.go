@@ -70,6 +70,7 @@ func newPNFixtureWithRecipientCost(t *testing.T, pnAppData []byte, bobStampCost 
 	if err := tB.RegisterLocal(&rns.LocalDestination{
 		DestHash: f.nodeDest,
 		Identity: node,
+		LinkCost: &pnLinkCost,          // a node asks PROPAGATION_LINK_COST (SPEC §6.1.1)
 		OnPacket: func(*rns.Packet) {}, // uploads only arrive via link
 		OnLinkPlaintext: func(plaintext []byte) {
 			f.mu.Lock()
@@ -90,12 +91,12 @@ func newPNFixtureWithRecipientCost(t *testing.T, pnAppData []byte, bobStampCost 
 
 	// Announce the node (lxmf.propagation aspect, §5.8.5 app_data) and
 	// bob (lxmf.delivery) from B; alice needs both in her known table.
-	nodePkt, err := rns.BuildAnnounce(node, PropagationFullName(), pnAppData, nil)
+	nodePkt, err := testAnnounce(node, PropagationFullName(), pnAppData, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	bobAppData, _ := rns.EncodeLXMFAppData([]byte("bob"), bobStampCost)
-	bobPkt, err := rns.BuildAnnounce(bob, FullName(), bobAppData, nil)
+	bobPkt, err := testAnnounce(bob, FullName(), bobAppData, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

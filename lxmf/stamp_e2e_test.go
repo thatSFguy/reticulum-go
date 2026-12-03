@@ -240,7 +240,7 @@ func newStampFixture(t *testing.T, recipientCost int) *stampFixture {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pkt, err := rns.BuildAnnounce(id, FullName(), appData, nil)
+		pkt, err := testAnnounce(id, FullName(), appData, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -314,11 +314,11 @@ func TestRatchetEndToEndDelivery(t *testing.T) {
 
 	appData, _ := rns.EncodeLXMFAppData([]byte("peer"), nil)
 	// Bob announces WITH his ratchet; alice announces without.
-	bobPkt, err := rns.BuildAnnounce(bob, FullName(), appData, keeper.Current())
+	bobPkt, err := testAnnounce(bob, FullName(), appData, keeper.Current())
 	if err != nil {
 		t.Fatal(err)
 	}
-	alicePkt, err := rns.BuildAnnounce(alice, FullName(), appData, nil)
+	alicePkt, err := testAnnounce(alice, FullName(), appData, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -43,7 +43,7 @@ func TestSendTimesOutWhenRecipientOffline(t *testing.T) {
 	// is NOT registered on any transport — he's offline.
 	bobDest := bob.DestinationHashFor(FullName())
 	appData, _ := rns.EncodeLXMFAppData([]byte("bob"), nil)
-	pkt, err := rns.BuildAnnounce(bob, FullName(), appData, nil)
+	pkt, err := testAnnounce(bob, FullName(), appData, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
